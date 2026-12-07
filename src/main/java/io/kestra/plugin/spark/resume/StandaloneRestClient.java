@@ -2,21 +2,29 @@ package io.kestra.plugin.spark.resume;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.UncheckedIOException;
+import java.net.ConnectException;
 import java.net.URI;
 import java.net.URLEncoder;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
+import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
-import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.Optional;
 
+import javax.net.ssl.SSLHandshakeException;
+
+import org.apache.hc.client5.http.ConnectTimeoutException;
 import org.apache.spark.launcher.SparkLauncher;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
+import io.kestra.core.exceptions.IllegalVariableEvaluationException;
+import io.kestra.core.http.HttpRequest;
+import io.kestra.core.http.client.HttpClient;
+import io.kestra.core.http.client.HttpClientException;
+import io.kestra.core.http.client.configurations.HttpConfiguration;
+import io.kestra.core.runners.RunContext;
 import io.kestra.core.serializers.JacksonMapper;
 
 /**
@@ -25,8 +33,6 @@ import io.kestra.core.serializers.JacksonMapper;
 public class StandaloneRestClient implements AutoCloseable {
     private static final ObjectMapper MAPPER = JacksonMapper.ofJson();
     private static final String PROTOCOL_VERSION = "v1";
-    private static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(10);
-    private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(30);
     // Spark answers with small JSON messages, anything bigger comes from another service
     static final int MAX_BODY_BYTES = 1024 * 1024;
     static final int MAX_BODY_IN_MESSAGE = 500;
@@ -34,11 +40,12 @@ public class StandaloneRestClient implements AutoCloseable {
     private final URI submissionsUri;
     private final HttpClient httpClient;
 
-    public StandaloneRestClient(String restUrl) {
+    /**
+     * @param configuration timeouts and proxy of the connection, it must set {@code allowFailed} as HTTP errors are analyzed here
+     */
+    public StandaloneRestClient(RunContext runContext, HttpConfiguration configuration, String restUrl) throws IllegalVariableEvaluationException {
         this.submissionsUri = URI.create(stripTrailingSlash(restUrl) + "/" + PROTOCOL_VERSION + "/submissions/");
-        this.httpClient = HttpClient.newBuilder()
-            .connectTimeout(CONNECT_TIMEOUT)
-            .build();
+        this.httpClient = new HttpClient(runContext, configuration);
     }
 
     /**
@@ -54,13 +61,23 @@ public class StandaloneRestClient implements AutoCloseable {
         body.put("sparkProperties", submission.sparkProperties());
         body.put("environmentVariables", submission.environmentVariables());
 
-        var request = HttpRequest.newBuilder(submissionsUri.resolve("create"))
-            .timeout(REQUEST_TIMEOUT)
-            .header("Content-Type", "application/json;charset=UTF-8")
-            .POST(HttpRequest.BodyPublishers.ofString(MAPPER.writeValueAsString(body)))
+        var request = HttpRequest.builder()
+            .uri(submissionsUri.resolve("create"))
+            .method("POST")
+            .body(
+                HttpRequest.StringRequestBody.builder()
+                    .contentType("application/json")
+                    .charset(StandardCharsets.UTF_8)
+                    .content(MAPPER.writeValueAsString(body))
+                    .build()
+            )
             .build();
 
         var response = send(request, "CreateSubmissionResponse");
+        // the request is not abortable once sent, so an interrupt means the outcome of the submission is unknown
+        if (Thread.currentThread().isInterrupted()) {
+            throw new InterruptedException("Interrupted while submitting the driver");
+        }
         var submissionId = text(response, "submissionId");
         if (!response.path("success").asBoolean(false) || submissionId == null) {
             throw new SubmissionRejectedException(
@@ -72,9 +89,9 @@ public class StandaloneRestClient implements AutoCloseable {
     }
 
     public DriverStatus status(String submissionId) throws IOException, InterruptedException {
-        var request = HttpRequest.newBuilder(submissionsUri.resolve("status/" + encode(submissionId)))
-            .timeout(REQUEST_TIMEOUT)
-            .GET()
+        var request = HttpRequest.builder()
+            .uri(submissionsUri.resolve("status/" + encode(submissionId)))
+            .method("GET")
             .build();
 
         var response = send(request, "SubmissionStatusResponse");
@@ -92,28 +109,31 @@ public class StandaloneRestClient implements AutoCloseable {
      * Requests the Master to kill a driver, returning whether the Master accepted the request.
      */
     public boolean kill(String submissionId) throws IOException, InterruptedException {
-        var request = HttpRequest.newBuilder(submissionsUri.resolve("kill/" + encode(submissionId)))
-            .timeout(REQUEST_TIMEOUT)
-            .POST(HttpRequest.BodyPublishers.noBody())
+        var request = HttpRequest.builder()
+            .uri(submissionsUri.resolve("kill/" + encode(submissionId)))
+            .method("POST")
             .build();
 
         return send(request, "KillSubmissionResponse").path("success").asBoolean(false);
     }
 
     @Override
-    public void close() {
+    public void close() throws IOException {
         httpClient.close();
     }
 
     private JsonNode send(HttpRequest request, String expectedAction) throws IOException, InterruptedException {
-        var response = httpClient.send(request, HttpResponse.BodyHandlers.ofInputStream());
-        var status = response.statusCode();
-
-        byte[] bytes;
-        try (InputStream body = response.body()) {
-            bytes = body.readNBytes(MAX_BODY_BYTES + 1);
-        }
+        var captured = execute(request);
+        var status = captured.status;
+        var bytes = captured.body;
         var body = new String(bytes, 0, Math.min(bytes.length, MAX_BODY_BYTES), StandardCharsets.UTF_8);
+
+        if (status == 407) {
+            // never include the proxy configuration here: it holds the credentials
+            throw new NotDeliveredException(
+                "Proxy authentication failed for the Spark Master REST API at " + request.getUri() + " (HTTP 407): check the `proxy` username and password."
+            );
+        }
 
         // a proxy may have forwarded the request before failing, so the outcome stays unknown
         if (status == 502 || status == 504) {
@@ -138,8 +158,67 @@ public class StandaloneRestClient implements AutoCloseable {
         return json;
     }
 
+    private record Captured(int status, byte[] body) {
+    }
+
+    // The entity is closed once the consumer returns, so the (bounded) body is read inside it
+    private Captured execute(HttpRequest request) throws IOException {
+        var holder = new Captured[1];
+        try {
+            httpClient.request(request, response ->
+            {
+                try (InputStream in = response.getBody()) {
+                    holder[0] = new Captured(response.getStatus().getCode(), in == null ? new byte[0] : in.readNBytes(MAX_BODY_BYTES + 1));
+                } catch (IOException e) {
+                    throw new UncheckedIOException(e);
+                }
+            });
+        } catch (HttpClientException e) {
+            throw classify(e);
+        } catch (IllegalVariableEvaluationException e) {
+            throw new IllegalStateException("Unable to render the HTTP client configuration: " + e.getMessage(), e);
+        } catch (UncheckedIOException e) {
+            throw classify(e.getCause());
+        } catch (RuntimeException e) {
+            // the Kestra client wraps most IOExceptions (timeouts, unknown host...) in a RuntimeException
+            if (hasIOExceptionCause(e)) {
+                throw classify(e);
+            }
+            throw e;
+        }
+
+        return holder[0];
+    }
+
+    private static boolean hasIOExceptionCause(Throwable throwable) {
+        for (var cause = throwable.getCause(); cause != null; cause = cause.getCause()) {
+            if (cause instanceof IOException) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Only failures that happen before the request is sent are NotDelivered: anything else (e.g. a read timeout) may have reached the Master
+    private static IOException classify(Throwable throwable) {
+        for (var cause = throwable; cause != null; cause = cause.getCause()) {
+            if (
+                cause instanceof ConnectException || cause instanceof ConnectTimeoutException || cause instanceof UnknownHostException
+                    || cause instanceof SSLHandshakeException
+            ) {
+                return new NotDeliveredException(message(throwable), throwable);
+            }
+        }
+
+        return throwable instanceof IOException io ? io : new IOException(message(throwable), throwable);
+    }
+
+    private static String message(Throwable throwable) {
+        return throwable.getMessage() != null ? throwable.getMessage() : throwable.getClass().getSimpleName();
+    }
+
     private static String unexpected(HttpRequest request, int status, String detail) {
-        return "Unexpected response from the Spark Master REST API at " + request.uri() + " (HTTP " + status + "): " + truncate(detail);
+        return "Unexpected response from the Spark Master REST API at " + request.getUri() + " (HTTP " + status + "): " + truncate(detail);
     }
 
     static String truncate(String value) {
@@ -191,6 +270,19 @@ public class StandaloneRestClient implements AutoCloseable {
     public static class UnexpectedResponseException extends IOException {
         public UnexpectedResponseException(String message) {
             super(message);
+        }
+    }
+
+    /**
+     * The request did not reach a server, or a proxy refused it, so no driver was created.
+     */
+    public static class NotDeliveredException extends IOException {
+        public NotDeliveredException(String message) {
+            super(message);
+        }
+
+        public NotDeliveredException(String message, Throwable cause) {
+            super(message, cause);
         }
     }
 }

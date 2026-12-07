@@ -10,6 +10,7 @@ import org.junit.jupiter.api.Test;
 
 import com.google.common.collect.ImmutableMap;
 
+import io.kestra.core.http.client.configurations.HttpConfiguration;
 import io.kestra.core.junit.annotations.KestraTest;
 import io.kestra.core.models.property.Property;
 import io.kestra.core.runners.RunContext;
@@ -60,7 +61,7 @@ class JarSubmitResumeClusterTest {
         worker.interrupt();
         worker.join(30_000);
 
-        try (StandaloneRestClient client = new StandaloneRestClient(REST_URL)) {
+        try (StandaloneRestClient client = new StandaloneRestClient(runContext, HttpConfiguration.builder().allowFailed(Property.ofValue(true)).build(), REST_URL)) {
             assertThat(client.status(submissionId).state().isTerminal(), is(false));
         }
 
@@ -95,7 +96,7 @@ class JarSubmitResumeClusterTest {
         worker.interrupt();
         worker.join(30_000);
 
-        try (StandaloneRestClient client = new StandaloneRestClient(REST_URL)) {
+        try (StandaloneRestClient client = new StandaloneRestClient(runContext, HttpConfiguration.builder().allowFailed(Property.ofValue(true)).build(), REST_URL)) {
             await().atMost(TIMEOUT).until(() -> client.status(submissionId).state() == DriverState.KILLED);
         }
         assertThat(new ResumeStateStore(runContext).get(), is(Optional.empty()));

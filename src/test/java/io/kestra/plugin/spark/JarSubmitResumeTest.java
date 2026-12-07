@@ -1,6 +1,7 @@
 package io.kestra.plugin.spark;
 
 import java.io.IOException;
+import java.net.Proxy;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
@@ -14,6 +15,7 @@ import org.junit.jupiter.api.Timeout;
 
 import com.google.common.collect.ImmutableMap;
 
+import io.kestra.core.http.client.configurations.ProxyConfiguration;
 import io.kestra.core.junit.annotations.KestraTest;
 import io.kestra.core.models.executions.LogEntry;
 import io.kestra.core.models.property.Property;
@@ -26,6 +28,7 @@ import io.kestra.core.utils.TestsUtils;
 import io.kestra.plugin.spark.resume.ResumeRecord;
 import io.kestra.plugin.spark.resume.ResumeStateStore;
 import io.kestra.plugin.spark.resume.StandaloneRestClient;
+import io.kestra.plugin.spark.resume.StubBasicAuthProxy;
 import io.kestra.plugin.spark.resume.StubSparkMaster;
 
 import jakarta.inject.Inject;
@@ -308,7 +311,7 @@ class JarSubmitResumeTest {
             .build();
         var runContext = runContext(task);
 
-        assertThrows(java.net.ConnectException.class, () -> task.run(runContext));
+        assertThrows(StandaloneRestClient.NotDeliveredException.class, () -> task.run(runContext));
 
         assertThat(store(runContext).get(), is(Optional.empty()));
     }
@@ -417,6 +420,61 @@ class JarSubmitResumeTest {
             assertRejected(task, "JarSubmit");
             assertThat(master.createBodies, empty());
         }
+    }
+
+    @Test
+    void submitsThroughAnAuthenticatingProxy() throws Exception {
+        try (var master = new StubSparkMaster().states("RUNNING", "FINISHED"); var proxy = new StubBasicAuthProxy("kestra", "s3cr3t-pass")) {
+            var task = task(master).proxy(proxy(proxy.port(), Proxy.Type.HTTP, "kestra", "s3cr3t-pass")).build();
+            var runContext = runContext(task);
+
+            var output = task.run(runContext);
+
+            assertThat(output.getVars().get("driverState"), is("FINISHED"));
+            assertThat(master.createBodies, hasSize(1));
+            assertThat(proxy.relayed, hasItem("POST /v1/submissions/create"));
+            assertThat(proxy.relayed, hasItem("GET /v1/submissions/status/" + StubSparkMaster.SUBMISSION_ID));
+            assertThat(store(runContext).get(), is(Optional.empty()));
+        }
+    }
+
+    @Test
+    void forgetsASubmissionRefusedByTheProxy() throws Exception {
+        try (var master = new StubSparkMaster(); var proxy = new StubBasicAuthProxy("kestra", "s3cr3t-pass")) {
+            var task = task(master).proxy(proxy(proxy.port(), Proxy.Type.HTTP, "kestra", "wrong-password")).build();
+            var runContext = runContext(task);
+            var logs = logs();
+
+            var exception = assertThrows(StandaloneRestClient.NotDeliveredException.class, () -> task.run(runContext));
+
+            assertThat(exception.getMessage(), containsString("HTTP 407"));
+            assertThat(master.createBodies, empty());
+            // nothing reached the Master, so a retry can submit again
+            assertThat(store(runContext).get(), is(Optional.empty()));
+            assertThat(containsMessage(logs, runContext, "wrong-password"), is(false));
+        }
+    }
+
+    @Test
+    void rejectsInvalidProxyConfigurationsBeforeWritingState() throws Exception {
+        try (var master = new StubSparkMaster()) {
+            assertRejected(task(master).proxy(proxy(3128, Proxy.Type.DIRECT, null, null)).build(), "proxy.type");
+            assertRejected(task(master).proxy(proxy(3128, Proxy.Type.SOCKS, null, null)).build(), "proxy.type");
+            assertRejected(task(master).proxy(proxy(null, Proxy.Type.HTTP, null, null)).build(), "proxy.port");
+            assertRejected(task(master).proxy(proxy(3128, Proxy.Type.HTTP, "kestra", null)).build(), "proxy.username");
+            assertRejected(task(master).proxy(proxy(3128, Proxy.Type.HTTP, null, "s3cr3t-pass")).build(), "proxy.username");
+            assertThat(master.createBodies, empty());
+        }
+    }
+
+    private static ProxyConfiguration proxy(Integer port, Proxy.Type type, String username, String password) {
+        return ProxyConfiguration.builder()
+            .type(Property.ofValue(type))
+            .address(Property.ofValue("localhost"))
+            .port(port == null ? null : Property.ofValue(port))
+            .username(username == null ? null : Property.ofValue(username))
+            .password(password == null ? null : Property.ofValue(password))
+            .build();
     }
 
     private void assertRejected(AbstractSubmit task, String expectedMessage) throws Exception {

@@ -3,10 +3,9 @@ package io.kestra.plugin.spark;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
-import java.net.ConnectException;
+import java.net.Proxy;
 import java.net.URI;
 import java.net.URISyntaxException;
-import java.net.http.HttpConnectTimeoutException;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
@@ -27,6 +26,9 @@ import org.slf4j.Logger;
 import com.fasterxml.jackson.annotation.JsonIgnore;
 
 import io.kestra.core.exceptions.IllegalVariableEvaluationException;
+import io.kestra.core.http.client.configurations.HttpConfiguration;
+import io.kestra.core.http.client.configurations.ProxyConfiguration;
+import io.kestra.core.http.client.configurations.TimeoutConfiguration;
 import io.kestra.core.models.annotations.PluginProperty;
 import io.kestra.core.models.property.Property;
 import io.kestra.core.models.tasks.RunnableTask;
@@ -65,6 +67,8 @@ public abstract class AbstractSubmit extends Task implements RunnableTask<Script
     // How long the Master REST API may stay unreachable while polling
     private static final Duration STATUS_ERROR_TOLERANCE = Duration.ofMinutes(5);
     private static final Duration MIN_POLL_INTERVAL = Duration.ofSeconds(1);
+    private static final Duration REST_CONNECT_TIMEOUT = Duration.ofSeconds(10);
+    private static final Duration REST_READ_IDLE_TIMEOUT = Duration.ofSeconds(30);
 
     @Schema(
         title = "Set Spark master endpoint",
@@ -204,6 +208,26 @@ public abstract class AbstractSubmit extends Task implements RunnableTask<Script
     private Property<String> restUrl;
 
     @Schema(
+        title = "HTTP proxy for the Spark Master REST API",
+        description = """
+            Used when `resume` is true: the calls to `restUrl` go through this proxy. Only `HTTP` proxies are \
+            supported, so `type: HTTP` and `port` must be set along with `address`. `username` and `password` enable \
+            Basic proxy authentication; set both or none. When unset, the Master is contacted directly and the JVM \
+            `http(s).proxyHost` system properties are not used. A task run that is resumed re-attaches to its driver \
+            with the current `proxy`.""",
+        example = """
+            proxy:
+              type: HTTP
+              address: proxy.example.com
+              port: 3128
+              username: "{{ secret('PROXY_USERNAME') }}"
+              password: "{{ secret('PROXY_PASSWORD') }}"
+            """
+    )
+    @PluginProperty(group = "connection")
+    private ProxyConfiguration proxy;
+
+    @Schema(
         title = "Interval between two driver status checks",
         description = "Used when `resume` is true. Minimum 1 second, defaults to 5 seconds."
     )
@@ -235,6 +259,19 @@ public abstract class AbstractSubmit extends Task implements RunnableTask<Script
     @ToString.Exclude
     @EqualsAndHashCode.Exclude
     private transient volatile Logger runLogger;
+
+    // kill() runs on another thread without a RunContext, and must reach the Master through the same proxy
+    @JsonIgnore
+    @Getter(AccessLevel.NONE)
+    @ToString.Exclude
+    @EqualsAndHashCode.Exclude
+    private transient volatile RunContext runContext;
+
+    @JsonIgnore
+    @Getter(AccessLevel.NONE)
+    @ToString.Exclude
+    @EqualsAndHashCode.Exclude
+    private transient volatile HttpConfiguration restHttpConfiguration;
 
     abstract protected void configure(RunContext runContext, SparkLauncher spark) throws Exception;
 
@@ -335,6 +372,20 @@ public abstract class AbstractSubmit extends Task implements RunnableTask<Script
         var rRestUrl = runContext.render(this.restUrl).as(String.class).orElseGet(() -> defaultRestUrl(rMaster));
         // validated before any state is written
         var submission = this.clusterSubmission(runContext);
+        // validated before any state is written, as a record left PENDING blocks every retry
+        this.validateProxy(runContext);
+        this.runContext = runContext;
+        this.restHttpConfiguration = HttpConfiguration.builder()
+            .proxy(this.proxy)
+            .timeout(
+                TimeoutConfiguration.builder()
+                    .connectTimeout(Property.ofValue(REST_CONNECT_TIMEOUT))
+                    .readIdleTimeout(Property.ofValue(REST_READ_IDLE_TIMEOUT))
+                    .build()
+            )
+            // HTTP errors are analyzed by the REST client
+            .allowFailed(Property.ofValue(true))
+            .build();
 
         var store = new ResumeStateStore(runContext);
         var previous = store.get();
@@ -381,7 +432,7 @@ public abstract class AbstractSubmit extends Task implements RunnableTask<Script
         }
 
         DriverStatus status;
-        try (var client = new StandaloneRestClient(driverRestUrl)) {
+        try (var client = new StandaloneRestClient(this.runContext, this.restHttpConfiguration, driverRestUrl)) {
             status = this.waitForDriver(logger, client, submissionId, rPollInterval, store, namespace);
         } catch (InterruptedException e) {
             if (this.killed.get()) {
@@ -416,12 +467,37 @@ public abstract class AbstractSubmit extends Task implements RunnableTask<Script
             .build();
     }
 
+    private void validateProxy(RunContext runContext) throws IllegalVariableEvaluationException {
+        if (this.proxy == null) {
+            return;
+        }
+
+        var rAddress = runContext.render(this.proxy.getAddress()).as(String.class).filter(value -> !value.isBlank());
+        if (rAddress.isEmpty()) {
+            // the HTTP client ignores a proxy without address
+            return;
+        }
+
+        if (runContext.render(this.proxy.getType()).as(Proxy.Type.class).orElse(Proxy.Type.DIRECT) != Proxy.Type.HTTP) {
+            throw new IllegalArgumentException("`proxy.type` must be `HTTP` when `proxy.address` is set: other proxy types are not supported.");
+        }
+        if (runContext.render(this.proxy.getPort()).as(Integer.class).isEmpty()) {
+            throw new IllegalArgumentException("`proxy.port` is required when `proxy.address` is set.");
+        }
+
+        var hasUsername = runContext.render(this.proxy.getUsername()).as(String.class).isPresent();
+        var hasPassword = runContext.render(this.proxy.getPassword()).as(String.class).isPresent();
+        if (hasUsername != hasPassword) {
+            throw new IllegalArgumentException("`proxy.username` and `proxy.password` must be set together.");
+        }
+    }
+
     private String submit(ResumeStateStore store, String driverRestUrl, ClusterSubmission submission) throws Exception {
-        try (var client = new StandaloneRestClient(driverRestUrl)) {
+        try (var client = new StandaloneRestClient(this.runContext, this.restHttpConfiguration, driverRestUrl)) {
             return client.create(submission);
         } catch (
-            StandaloneRestClient.SubmissionRejectedException | StandaloneRestClient.UnexpectedResponseException | ConnectException
-            | HttpConnectTimeoutException e
+            StandaloneRestClient.SubmissionRejectedException | StandaloneRestClient.UnexpectedResponseException
+            | StandaloneRestClient.NotDeliveredException e
         ) {
             // the request never reached a Master, or was answered without creating a driver
             store.delete();
@@ -505,7 +581,7 @@ public abstract class AbstractSubmit extends Task implements RunnableTask<Script
 
     private void killDriver(String driverRestUrl, String submissionId) {
         var logger = this.runLogger;
-        try (var client = new StandaloneRestClient(driverRestUrl)) {
+        try (var client = new StandaloneRestClient(this.runContext, this.restHttpConfiguration, driverRestUrl)) {
             if (client.kill(submissionId)) {
                 logger.info("Spark driver '{}' killed", submissionId);
             } else {
