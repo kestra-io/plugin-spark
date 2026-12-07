@@ -21,6 +21,7 @@ import jakarta.inject.Inject;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.*;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
 @KestraTest
 class StandaloneRestClientTest {
@@ -106,6 +107,18 @@ class StandaloneRestClientTest {
     void oversizedBodyIsAnUnexpectedResponse() throws Exception {
         try (var master = new StubSparkMaster(); var client = new StandaloneRestClient(runContextFactory.of(), config(null, null), master.url() + "/huge")) {
             var exception = assertThrows(StandaloneRestClient.UnexpectedResponseException.class, () -> client.status(StubSparkMaster.SUBMISSION_ID));
+
+            assertThat(exception.getMessage(), containsString("larger than"));
+        }
+    }
+
+    @Test
+    void endlessBodyIsAbortedInsteadOfDrained() throws Exception {
+        try (var master = new StubSparkMaster(); var client = client(master.url() + "/endless", null, null)) {
+            var exception = assertTimeoutPreemptively(
+                Duration.ofSeconds(5),
+                () -> assertThrows(StandaloneRestClient.UnexpectedResponseException.class, () -> client.status(StubSparkMaster.SUBMISSION_ID))
+            );
 
             assertThat(exception.getMessage(), containsString("larger than"));
         }

@@ -48,6 +48,8 @@ public class StubSparkMaster implements AutoCloseable {
         // other services a wrong restUrl may point to
         this.server.createContext("/long-html/", exchange -> respond(exchange, 404, LONG_HTML));
         this.server.createContext("/huge/", exchange -> respond(exchange, 200, "{\"action\":\"" + "x".repeat(StandaloneRestClient.MAX_BODY_BYTES) + "\"}"));
+        // never ends: the server stops writing once the client drops the connection
+        this.server.createContext("/endless/", this::endless);
         // a slow create request must not block the other endpoints
         this.server.setExecutor(executor);
         this.server.start();
@@ -149,6 +151,19 @@ public class StubSparkMaster implements AutoCloseable {
                 "message", "Kill request for " + submissionId + " submitted"
             )
         );
+    }
+
+    private void endless(HttpExchange exchange) throws IOException {
+        exchange.sendResponseHeaders(200, 0);
+        try (OutputStream os = exchange.getResponseBody()) {
+            var chunk = new byte[8192];
+            while (true) {
+                os.write(chunk);
+                os.flush();
+            }
+        } catch (IOException e) {
+            // the client aborted the connection
+        }
     }
 
     private static String lastPathSegment(HttpExchange exchange) {

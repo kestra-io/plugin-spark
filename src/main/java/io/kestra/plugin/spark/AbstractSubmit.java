@@ -393,6 +393,7 @@ public abstract class AbstractSubmit extends Task implements RunnableTask<Script
 
         String submissionId;
         String driverRestUrl;
+        var interrupted = false;
         if (previous.isPresent()) {
             var record = previous.get();
             if (record.status() == ResumeRecord.Status.PENDING) {
@@ -421,16 +422,27 @@ public abstract class AbstractSubmit extends Task implements RunnableTask<Script
             try (var client = new StandaloneRestClient(runContext, this.restHttpConfiguration, driverRestUrl)) {
                 store.put(ResumeRecord.pending(driverRestUrl));
                 submissionId = this.submit(store, client, submission);
+                // a kill during the request leaves the flag set, and storages such as S3 fail the write when it is
+                interrupted = Thread.interrupted();
             }
-            store.put(ResumeRecord.submitted(submissionId, driverRestUrl));
-            logger.info("Submitted Spark driver '{}' to {}", submissionId, driverRestUrl);
         }
 
-        this.currentRestUrl = driverRestUrl;
-        this.currentSubmissionId.set(submissionId);
-        if (this.killed.get()) {
-            // kill() ran before the submission id was known
-            this.killDriver(driverRestUrl, submissionId);
+        try {
+            if (!resumed) {
+                store.put(ResumeRecord.submitted(submissionId, driverRestUrl));
+                logger.info("Submitted Spark driver '{}' to {}", submissionId, driverRestUrl);
+            }
+
+            this.currentRestUrl = driverRestUrl;
+            this.currentSubmissionId.set(submissionId);
+            if (this.killed.get()) {
+                // kill() ran before the submission id was known
+                this.killDriver(driverRestUrl, submissionId);
+            }
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
         }
 
         DriverStatus status;

@@ -14,6 +14,7 @@ import java.util.concurrent.CancellationException;
 import javax.net.ssl.SSLHandshakeException;
 
 import org.apache.hc.client5.http.ConnectTimeoutException;
+import org.apache.hc.core5.http.io.EofSensorInputStream;
 import org.apache.spark.launcher.SparkLauncher;
 
 import com.fasterxml.jackson.databind.JsonNode;
@@ -154,23 +155,35 @@ public class StandaloneRestClient implements AutoCloseable {
         return json;
     }
 
+    private static class OversizedBodyException extends RuntimeException {
+        OversizedBodyException() {
+            super(null, null, false, false);
+        }
+    }
+
     private record Captured(int status, byte[] body) {
     }
 
-    // The entity is closed once the consumer returns, so the (bounded) body is read inside it.
-    // Limit: closing the stream makes Apache drain the rest of the body, and the core client exposes no way to abort the
-    // connection instead, so an endless body is only bounded by the read idle timeout (it stalls), not by the size cap.
+    // The entity is closed once the consumer returns, so the bounded body is read inside it; an oversized one aborts the connection instead of draining it.
     private Captured execute(HttpRequest request) throws IOException, InterruptedException {
         var holder = new Captured[1];
         try {
             httpClient.request(request, response ->
             {
                 try (var in = response.getBody()) {
-                    holder[0] = new Captured(response.getStatus().getCode(), in == null ? new byte[0] : in.readNBytes(MAX_BODY_BYTES + 1));
+                    var bytes = in == null ? new byte[0] : in.readNBytes(MAX_BODY_BYTES + 1);
+                    holder[0] = new Captured(response.getStatus().getCode(), bytes);
+                    if (bytes.length > MAX_BODY_BYTES && in instanceof EofSensorInputStream eof) {
+                        // closing the stream would drain an endless body
+                        eof.abort();
+                        throw new OversizedBodyException();
+                    }
                 } catch (IOException e) {
                     throw new UncheckedIOException(e);
                 }
             });
+        } catch (OversizedBodyException e) {
+            // the body was captured before the abort
         } catch (HttpClientException e) {
             throw classify(e);
         } catch (IllegalVariableEvaluationException e) {

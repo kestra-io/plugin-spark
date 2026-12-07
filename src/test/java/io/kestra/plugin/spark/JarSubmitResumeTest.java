@@ -1,6 +1,7 @@
 package io.kestra.plugin.spark;
 
 import java.io.IOException;
+import java.lang.reflect.InvocationTargetException;
 import java.net.Proxy;
 import java.time.Duration;
 import java.util.List;
@@ -24,6 +25,8 @@ import io.kestra.core.queues.QueueInterface;
 import io.kestra.core.runners.RunContext;
 import io.kestra.core.runners.RunContextFactory;
 import io.kestra.core.serializers.JacksonMapper;
+import io.kestra.core.services.KVStoreService;
+import io.kestra.core.storages.kv.KVStore;
 import io.kestra.core.utils.TestsUtils;
 import io.kestra.plugin.spark.resume.ResumeRecord;
 import io.kestra.plugin.spark.resume.ResumeStateStore;
@@ -31,8 +34,10 @@ import io.kestra.plugin.spark.resume.StandaloneRestClient;
 import io.kestra.plugin.spark.resume.StubBasicAuthProxy;
 import io.kestra.plugin.spark.resume.StubSparkMaster;
 
+import io.micronaut.context.annotation.Replaces;
 import jakarta.inject.Inject;
 import jakarta.inject.Named;
+import jakarta.inject.Singleton;
 
 import static org.awaitility.Awaitility.await;
 import static org.hamcrest.MatcherAssert.assertThat;
@@ -49,6 +54,29 @@ class JarSubmitResumeTest {
 
     @Inject
     private RunContextFactory runContextFactory;
+
+    // Like storage-s3, whose writes fail when the calling thread is interrupted: a kill during the submission must not lose the driver id
+    @Singleton
+    @Replaces(KVStoreService.class)
+    static class InterruptSensitiveKVStoreService extends KVStoreService {
+        @Override
+        public KVStore get(String tenant, String namespace, String fromNamespace) {
+            var delegate = super.get(tenant, namespace, fromNamespace);
+            return (KVStore) java.lang.reflect.Proxy.newProxyInstance(
+                KVStore.class.getClassLoader(), new Class<?>[] { KVStore.class }, (proxy, method, args) ->
+                {
+                    if (method.getName().equals("put") && Thread.currentThread().isInterrupted()) {
+                        throw new IOException("Storage write interrupted");
+                    }
+                    try {
+                        return method.invoke(delegate, args);
+                    } catch (InvocationTargetException e) {
+                        throw e.getCause();
+                    }
+                }
+            );
+        }
+    }
 
     @Inject
     @Named(QueueFactoryInterface.WORKERTASKLOG_NAMED)
