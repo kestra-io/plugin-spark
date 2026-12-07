@@ -370,9 +370,8 @@ public abstract class AbstractSubmit extends Task implements RunnableTask<Script
         }
 
         var rRestUrl = runContext.render(this.restUrl).as(String.class).orElseGet(() -> defaultRestUrl(rMaster));
-        // validated before any state is written
-        var submission = this.clusterSubmission(runContext);
         // validated before any state is written, as a record left PENDING blocks every retry
+        var submission = this.clusterSubmission(runContext);
         this.validateProxy(runContext);
         this.runContext = runContext;
         this.restHttpConfiguration = HttpConfiguration.builder()
@@ -418,8 +417,11 @@ public abstract class AbstractSubmit extends Task implements RunnableTask<Script
                 );
             }
 
-            store.put(ResumeRecord.pending(driverRestUrl));
-            submissionId = this.submit(store, driverRestUrl, submission);
+            // the client is built first: its configuration errors must not leave a PENDING record
+            try (var client = new StandaloneRestClient(runContext, this.restHttpConfiguration, driverRestUrl)) {
+                store.put(ResumeRecord.pending(driverRestUrl));
+                submissionId = this.submit(store, client, submission);
+            }
             store.put(ResumeRecord.submitted(submissionId, driverRestUrl));
             logger.info("Submitted Spark driver '{}' to {}", submissionId, driverRestUrl);
         }
@@ -481,8 +483,12 @@ public abstract class AbstractSubmit extends Task implements RunnableTask<Script
         if (runContext.render(this.proxy.getType()).as(Proxy.Type.class).orElse(Proxy.Type.DIRECT) != Proxy.Type.HTTP) {
             throw new IllegalArgumentException("`proxy.type` must be `HTTP` when `proxy.address` is set: other proxy types are not supported.");
         }
-        if (runContext.render(this.proxy.getPort()).as(Integer.class).isEmpty()) {
+        var rPort = runContext.render(this.proxy.getPort()).as(Integer.class);
+        if (rPort.isEmpty()) {
             throw new IllegalArgumentException("`proxy.port` is required when `proxy.address` is set.");
+        }
+        if (rPort.get() < 1 || rPort.get() > 65535) {
+            throw new IllegalArgumentException("`proxy.port` must be between 1 and 65535, got " + rPort.get() + ".");
         }
 
         var hasUsername = runContext.render(this.proxy.getUsername()).as(String.class).isPresent();
@@ -492,8 +498,8 @@ public abstract class AbstractSubmit extends Task implements RunnableTask<Script
         }
     }
 
-    private String submit(ResumeStateStore store, String driverRestUrl, ClusterSubmission submission) throws Exception {
-        try (var client = new StandaloneRestClient(this.runContext, this.restHttpConfiguration, driverRestUrl)) {
+    private String submit(ResumeStateStore store, StandaloneRestClient client, ClusterSubmission submission) throws Exception {
+        try {
             return client.create(submission);
         } catch (
             StandaloneRestClient.SubmissionRejectedException | StandaloneRestClient.UnexpectedResponseException
@@ -581,6 +587,8 @@ public abstract class AbstractSubmit extends Task implements RunnableTask<Script
 
     private void killDriver(String driverRestUrl, String submissionId) {
         var logger = this.runLogger;
+        // the task thread may already be interrupted by the worker, which would cancel the request
+        var wasInterrupted = Thread.interrupted();
         try (var client = new StandaloneRestClient(this.runContext, this.restHttpConfiguration, driverRestUrl)) {
             if (client.kill(submissionId)) {
                 logger.info("Spark driver '{}' killed", submissionId);
@@ -592,6 +600,10 @@ public abstract class AbstractSubmit extends Task implements RunnableTask<Script
             logger.warn("Interrupted while killing Spark driver '{}'", submissionId);
         } catch (Exception e) {
             logger.warn("Unable to kill Spark driver '{}': {}", submissionId, e.getMessage());
+        } finally {
+            if (wasInterrupted) {
+                Thread.currentThread().interrupt();
+            }
         }
     }
 

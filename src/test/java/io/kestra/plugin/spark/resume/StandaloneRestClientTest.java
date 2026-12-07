@@ -186,6 +186,25 @@ class StandaloneRestClientTest {
     }
 
     @Test
+    void refusedConnectTunnelIsNotDelivered() throws Exception {
+        try (var master = new StubSparkMaster(); var proxy = new StubBasicAuthProxy("kestra", "s3cr3t-pass")) {
+            // an https:// target is reached through a CONNECT tunnel
+            var httpsUrl = master.url().replace("http://", "https://");
+            try (var client = client(httpsUrl, proxy(proxy, "kestra", "wrong-password"), null)) {
+                var exception = assertThrows(StandaloneRestClient.NotDeliveredException.class, () -> client.create(SUBMISSION));
+
+                assertThat(exception.getMessage(), containsString("HTTP 407"));
+                assertThat(exception.getMessage(), not(containsString("wrong-password")));
+            }
+
+            assertThat(proxy.refused, everyItem(startsWith("CONNECT ")));
+            assertThat(proxy.refused, not(empty()));
+            assertThat(proxy.relayed, empty());
+            assertThat(master.createBodies, empty());
+        }
+    }
+
+    @Test
     void missingProxyCredentialsAreNotDelivered() throws Exception {
         try (var master = new StubSparkMaster(); var proxy = new StubBasicAuthProxy("kestra", "s3cr3t-pass")) {
             try (var client = client(master.url(), proxy(proxy, null, null), null)) {

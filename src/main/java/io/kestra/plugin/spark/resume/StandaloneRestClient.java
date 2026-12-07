@@ -1,7 +1,6 @@
 package io.kestra.plugin.spark.resume;
 
 import java.io.IOException;
-import java.io.InputStream;
 import java.io.UncheckedIOException;
 import java.net.ConnectException;
 import java.net.URI;
@@ -10,6 +9,7 @@ import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
 import java.util.Optional;
+import java.util.concurrent.CancellationException;
 
 import javax.net.ssl.SSLHandshakeException;
 
@@ -74,10 +74,6 @@ public class StandaloneRestClient implements AutoCloseable {
             .build();
 
         var response = send(request, "CreateSubmissionResponse");
-        // the request is not abortable once sent, so an interrupt means the outcome of the submission is unknown
-        if (Thread.currentThread().isInterrupted()) {
-            throw new InterruptedException("Interrupted while submitting the driver");
-        }
         var submissionId = text(response, "submissionId");
         if (!response.path("success").asBoolean(false) || submissionId == null) {
             throw new SubmissionRejectedException(
@@ -161,13 +157,15 @@ public class StandaloneRestClient implements AutoCloseable {
     private record Captured(int status, byte[] body) {
     }
 
-    // The entity is closed once the consumer returns, so the (bounded) body is read inside it
-    private Captured execute(HttpRequest request) throws IOException {
+    // The entity is closed once the consumer returns, so the (bounded) body is read inside it.
+    // Limit: closing the stream makes Apache drain the rest of the body, and the core client exposes no way to abort the
+    // connection instead, so an endless body is only bounded by the read idle timeout (it stalls), not by the size cap.
+    private Captured execute(HttpRequest request) throws IOException, InterruptedException {
         var holder = new Captured[1];
         try {
             httpClient.request(request, response ->
             {
-                try (InputStream in = response.getBody()) {
+                try (var in = response.getBody()) {
                     holder[0] = new Captured(response.getStatus().getCode(), in == null ? new byte[0] : in.readNBytes(MAX_BODY_BYTES + 1));
                 } catch (IOException e) {
                     throw new UncheckedIOException(e);
@@ -179,6 +177,10 @@ public class StandaloneRestClient implements AutoCloseable {
             throw new IllegalStateException("Unable to render the HTTP client configuration: " + e.getMessage(), e);
         } catch (UncheckedIOException e) {
             throw classify(e.getCause());
+        } catch (CancellationException e) {
+            // Apache cancels the connection lease when the thread is interrupted
+            Thread.currentThread().interrupt();
+            throw new InterruptedException("Interrupted while calling the Spark Master REST API");
         } catch (RuntimeException e) {
             // the Kestra client wraps most IOExceptions (timeouts, unknown host...) in a RuntimeException
             if (hasIOExceptionCause(e)) {

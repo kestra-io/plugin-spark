@@ -158,9 +158,9 @@ class JarSubmitResumeTest {
     }
 
     @Test
-    void killDuringTheSubmissionForgetsTheRecord() throws Exception {
+    void killDuringTheSubmissionKillsTheDriverAndForgetsTheRecord() throws Exception {
         try (var master = new StubSparkMaster().states("RUNNING")) {
-            master.createDelayMillis = 10_000;
+            master.createDelayMillis = 3_000;
             var task = task(master).build();
             var runContext = runContext(task);
             var error = new AtomicReference<Throwable>();
@@ -172,15 +172,17 @@ class JarSubmitResumeTest {
             worker.join(WAIT.toMillis());
 
             assertThat(error.get(), instanceOf(InterruptedException.class));
+            // the Master answered with the id, so the driver is killed
+            assertThat(master.killRequests, contains(StubSparkMaster.SUBMISSION_ID));
             // a killed task run is not resubmitted, so the record must not block a later restart
             assertThat(store(runContext).get(), is(Optional.empty()));
         }
     }
 
     @Test
-    void shutdownDuringTheSubmissionKeepsThePendingRecord() throws Exception {
+    void shutdownDuringTheSubmissionKeepsTheSubmittedRecord() throws Exception {
         try (var master = new StubSparkMaster().states("RUNNING")) {
-            master.createDelayMillis = 10_000;
+            master.createDelayMillis = 3_000;
             var task = task(master).build();
             var runContext = runContext(task);
 
@@ -189,8 +191,12 @@ class JarSubmitResumeTest {
             worker.interrupt();
             worker.join(WAIT.toMillis());
 
-            // the request may have created a driver, so the resubmitted attempt must not submit blindly
-            assertThat(store(runContext).get().map(ResumeRecord::status), is(Optional.of(ResumeRecord.Status.PENDING)));
+            // the Master answered, so the resubmitted attempt can re-attach to the driver
+            assertThat(master.killRequests, empty());
+            assertThat(
+                store(runContext).get().map(record -> record.status() + ":" + record.submissionId()),
+                is(Optional.of(ResumeRecord.Status.SUBMITTED + ":" + StubSparkMaster.SUBMISSION_ID))
+            );
         }
     }
 
@@ -461,6 +467,8 @@ class JarSubmitResumeTest {
             assertRejected(task(master).proxy(proxy(3128, Proxy.Type.DIRECT, null, null)).build(), "proxy.type");
             assertRejected(task(master).proxy(proxy(3128, Proxy.Type.SOCKS, null, null)).build(), "proxy.type");
             assertRejected(task(master).proxy(proxy(null, Proxy.Type.HTTP, null, null)).build(), "proxy.port");
+            assertRejected(task(master).proxy(proxy(0, Proxy.Type.HTTP, null, null)).build(), "proxy.port");
+            assertRejected(task(master).proxy(proxy(70000, Proxy.Type.HTTP, null, null)).build(), "proxy.port");
             assertRejected(task(master).proxy(proxy(3128, Proxy.Type.HTTP, "kestra", null)).build(), "proxy.username");
             assertRejected(task(master).proxy(proxy(3128, Proxy.Type.HTTP, null, "s3cr3t-pass")).build(), "proxy.username");
             assertThat(master.createBodies, empty());

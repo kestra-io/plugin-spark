@@ -70,6 +70,16 @@ public class StubBasicAuthProxy implements AutoCloseable {
                 var body = in.readNBytes(Integer.parseInt(headers.getOrDefault("content-length", "0")));
 
                 var parts = requestLine.split(" ");
+                if ("CONNECT".equals(parts[0])) {
+                    if (!expectedAuthorization.equals(headers.get("proxy-authorization"))) {
+                        refused.add("CONNECT " + parts[1]);
+                        write(out, 407, "Proxy Authentication Required", Map.of("Proxy-Authenticate", "Basic realm=\"stub\""), new byte[0]);
+                        continue;
+                    }
+                    relayed.add("CONNECT " + parts[1]);
+                    tunnel(socket, parts[1]);
+                    return;
+                }
                 var label = parts[0] + " " + URI.create(parts[1]).getPath();
                 if (!expectedAuthorization.equals(headers.get("proxy-authorization"))) {
                     refused.add(label);
@@ -82,6 +92,24 @@ public class StubBasicAuthProxy implements AutoCloseable {
             }
         } catch (IOException e) {
             // the client closed the connection
+        }
+    }
+
+    private void tunnel(Socket client, String hostPort) throws IOException {
+        var separator = hostPort.lastIndexOf(':');
+        try (var target = new Socket(hostPort.substring(0, separator), Integer.parseInt(hostPort.substring(separator + 1)))) {
+            client.getOutputStream().write("HTTP/1.1 200 Connection established\r\n\r\n".getBytes(StandardCharsets.UTF_8));
+            client.getOutputStream().flush();
+            var upstream = executor.submit(() ->
+            {
+                try {
+                    client.getInputStream().transferTo(target.getOutputStream());
+                } catch (IOException e) {
+                    // closed
+                }
+            });
+            target.getInputStream().transferTo(client.getOutputStream());
+            upstream.cancel(true);
         }
     }
 
