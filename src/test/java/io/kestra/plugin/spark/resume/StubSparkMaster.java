@@ -1,7 +1,6 @@
 package io.kestra.plugin.spark.resume;
 
 import java.io.IOException;
-import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
@@ -155,7 +154,7 @@ public class StubSparkMaster implements AutoCloseable {
 
     private void endless(HttpExchange exchange) throws IOException {
         exchange.sendResponseHeaders(200, 0);
-        try (OutputStream os = exchange.getResponseBody()) {
+        try (var os = exchange.getResponseBody()) {
             var chunk = new byte[8192];
             while (true) {
                 os.write(chunk);
@@ -175,7 +174,7 @@ public class StubSparkMaster implements AutoCloseable {
         var bytes = (body instanceof String string ? string : MAPPER.writeValueAsString(body)).getBytes(StandardCharsets.UTF_8);
         exchange.getResponseHeaders().add("Content-Type", "application/json;charset=utf-8");
         exchange.sendResponseHeaders(code, bytes.length);
-        try (OutputStream os = exchange.getResponseBody()) {
+        try (var os = exchange.getResponseBody()) {
             os.write(bytes);
         } catch (IOException e) {
             // the client gave up reading, e.g. on an oversized body

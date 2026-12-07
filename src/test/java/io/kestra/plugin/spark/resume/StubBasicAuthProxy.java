@@ -125,7 +125,7 @@ public class StubBasicAuthProxy implements AutoCloseable {
         }
 
         var code = connection.getResponseCode();
-        try (InputStream response = code >= 400 ? connection.getErrorStream() : connection.getInputStream()) {
+        try (var response = code >= 400 ? connection.getErrorStream() : connection.getInputStream()) {
             write(out, code, "Relayed", Map.of("Content-Type", "application/json;charset=utf-8"), response == null ? new byte[0] : response.readAllBytes());
         }
     }

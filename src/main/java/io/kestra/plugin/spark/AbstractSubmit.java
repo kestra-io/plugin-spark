@@ -428,16 +428,34 @@ public abstract class AbstractSubmit extends Task implements RunnableTask<Script
         }
 
         try {
-            if (!resumed) {
-                store.put(ResumeRecord.submitted(submissionId, driverRestUrl));
-                logger.info("Submitted Spark driver '{}' to {}", submissionId, driverRestUrl);
-            }
-
+            // published before the SUBMITTED write, so a kill landing during the write can reach the driver
             this.currentRestUrl = driverRestUrl;
             this.currentSubmissionId.set(submissionId);
             if (this.killed.get()) {
                 // kill() ran before the submission id was known
                 this.killDriver(driverRestUrl, submissionId);
+            }
+
+            if (!resumed) {
+                if (this.killed.get()) {
+                    // the driver is killed, so there is nothing left to re-attach to
+                    store.delete();
+                } else {
+                    try {
+                        store.put(ResumeRecord.submitted(submissionId, driverRestUrl));
+                    } catch (IOException e) {
+                        if (this.killed.get()) {
+                            // killed during the write: kill() reached the driver, the record must not block a restart
+                            try {
+                                store.delete();
+                            } catch (IOException suppressed) {
+                                e.addSuppressed(suppressed);
+                            }
+                        }
+                        throw e;
+                    }
+                }
+                logger.info("Submitted Spark driver '{}' to {}", submissionId, driverRestUrl);
             }
         } finally {
             if (interrupted) {

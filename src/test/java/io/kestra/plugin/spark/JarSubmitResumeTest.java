@@ -35,6 +35,7 @@ import io.kestra.plugin.spark.resume.StubBasicAuthProxy;
 import io.kestra.plugin.spark.resume.StubSparkMaster;
 
 import io.micronaut.context.annotation.Replaces;
+import io.micronaut.context.annotation.Requires;
 import jakarta.inject.Inject;
 import jakarta.inject.Named;
 import jakarta.inject.Singleton;
@@ -46,6 +47,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 
 // Covers the resume decision table of AbstractSubmit against an in-process Spark Master REST API
 @KestraTest
+@io.micronaut.context.annotation.Property(name = "spark-test.interrupt-sensitive-kv", value = "true")
 @Timeout(value = 2, unit = TimeUnit.MINUTES)
 class JarSubmitResumeTest {
     private static final String APP_JAR = "file:///opt/spark/examples/jars/spark-examples.jar";
@@ -56,15 +58,25 @@ class JarSubmitResumeTest {
     private RunContextFactory runContextFactory;
 
     // Like storage-s3, whose writes fail when the calling thread is interrupted: a kill during the submission must not lose the driver id
+    private static volatile Runnable onSubmittedWrite;
+
     @Singleton
+    @Requires(property = "spark-test.interrupt-sensitive-kv", value = "true")
     @Replaces(KVStoreService.class)
     static class InterruptSensitiveKVStoreService extends KVStoreService {
         @Override
         public KVStore get(String tenant, String namespace, String fromNamespace) {
             var delegate = super.get(tenant, namespace, fromNamespace);
+            // the PENDING record is written first, then the SUBMITTED one
+            var puts = new java.util.concurrent.atomic.AtomicInteger();
             return (KVStore) java.lang.reflect.Proxy.newProxyInstance(
                 KVStore.class.getClassLoader(), new Class<?>[] { KVStore.class }, (proxy, method, args) ->
                 {
+                    if (method.getName().equals("put") && puts.incrementAndGet() == 2 && onSubmittedWrite != null) {
+                        // a kill landing while the SUBMITTED record is written, on a storage that then fails the write
+                        onSubmittedWrite.run();
+                        throw new IOException("Storage write interrupted");
+                    }
                     if (method.getName().equals("put") && Thread.currentThread().isInterrupted()) {
                         throw new IOException("Storage write interrupted");
                     }
@@ -203,6 +215,25 @@ class JarSubmitResumeTest {
             // the Master answered with the id, so the driver is killed
             assertThat(master.killRequests, contains(StubSparkMaster.SUBMISSION_ID));
             // a killed task run is not resubmitted, so the record must not block a later restart
+            assertThat(store(runContext).get(), is(Optional.empty()));
+        }
+    }
+
+    @Test
+    void killDuringTheSubmittedWriteKillsTheDriverAndForgetsTheRecord() throws Exception {
+        try (var master = new StubSparkMaster().states("RUNNING")) {
+            var task = task(master).build();
+            var runContext = runContext(task);
+            onSubmittedWrite = task::kill;
+
+            try {
+                assertThrows(IOException.class, () -> task.run(runContext));
+            } finally {
+                onSubmittedWrite = null;
+            }
+
+            assertThat(master.killRequests, contains(StubSparkMaster.SUBMISSION_ID));
+            // no PENDING record is left behind
             assertThat(store(runContext).get(), is(Optional.empty()));
         }
     }
