@@ -9,6 +9,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.Test;
@@ -68,7 +69,7 @@ class JarSubmitResumeTest {
         public KVStore get(String tenant, String namespace, String fromNamespace) {
             var delegate = super.get(tenant, namespace, fromNamespace);
             // the PENDING record is written first, then the SUBMITTED one
-            var puts = new java.util.concurrent.atomic.AtomicInteger();
+            var puts = new AtomicInteger();
             return (KVStore) java.lang.reflect.Proxy.newProxyInstance(
                 KVStore.class.getClassLoader(), new Class<?>[] { KVStore.class }, (proxy, method, args) ->
                 {
@@ -77,7 +78,7 @@ class JarSubmitResumeTest {
                         onSubmittedWrite.run();
                         throw new IOException("Storage write interrupted");
                     }
-                    if (method.getName().equals("put") && Thread.currentThread().isInterrupted()) {
+                    if ((method.getName().equals("put") || method.getName().equals("delete")) && Thread.currentThread().isInterrupted()) {
                         throw new IOException("Storage write interrupted");
                     }
                     try {
@@ -224,7 +225,12 @@ class JarSubmitResumeTest {
         try (var master = new StubSparkMaster().states("RUNNING")) {
             var task = task(master).build();
             var runContext = runContext(task);
-            onSubmittedWrite = task::kill;
+            // the worker calls kill() then interrupts the task thread
+            onSubmittedWrite = () ->
+            {
+                task.kill();
+                Thread.currentThread().interrupt();
+            };
 
             try {
                 assertThrows(IOException.class, () -> task.run(runContext));

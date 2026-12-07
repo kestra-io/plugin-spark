@@ -439,6 +439,7 @@ public abstract class AbstractSubmit extends Task implements RunnableTask<Script
             if (!resumed) {
                 if (this.killed.get()) {
                     // the driver is killed, so there is nothing left to re-attach to
+                    interrupted |= Thread.interrupted();
                     store.delete();
                 } else {
                     try {
@@ -446,6 +447,7 @@ public abstract class AbstractSubmit extends Task implements RunnableTask<Script
                     } catch (IOException e) {
                         if (this.killed.get()) {
                             // killed during the write: kill() reached the driver, the record must not block a restart
+                            interrupted |= Thread.interrupted();
                             try {
                                 store.delete();
                             } catch (IOException suppressed) {
@@ -468,6 +470,8 @@ public abstract class AbstractSubmit extends Task implements RunnableTask<Script
             status = this.waitForDriver(logger, client, submissionId, rPollInterval, store, namespace);
         } catch (InterruptedException e) {
             if (this.killed.get()) {
+                // the rethrown exception carries the interrupt, and storages such as S3 fail the delete while the flag is set
+                Thread.interrupted();
                 store.delete();
             } else {
                 logger.warn(
@@ -541,6 +545,7 @@ public abstract class AbstractSubmit extends Task implements RunnableTask<Script
         } catch (InterruptedException e) {
             // a kill ends the task run, while a worker shutdown keeps the record for the resubmitted attempt
             if (this.killed.get()) {
+                Thread.interrupted();
                 store.delete();
             }
             throw e;
