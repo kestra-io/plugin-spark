@@ -34,7 +34,8 @@ Requirements:
 
 - `deployMode: CLUSTER`, so that the driver runs on the cluster and survives the worker. In client mode the driver runs inside the task and stops with it.
 - A standalone `spark://` master with the REST API enabled (`spark.master.rest.enabled=true`), reachable from the Kestra worker. `restUrl` defaults to port `6066` of the master host. The REST API is not authenticated unless you secure it, for example with `spark.master.rest.filters`.
-- Optionally, `proxy` routes the REST API calls through an HTTP proxy (`type: HTTP`, `address` and `port`; Basic authentication with `username` and `password`). SOCKS proxies are not supported.
+- Optionally, `proxy` routes the REST API calls through an HTTP proxy (`type: HTTP`, `address` and `port`, plus `username` and `password` for Basic authentication). SOCKS proxies are not supported.
+- The create call is never retried automatically, so a failed create never submits a second driver.
 - `JarSubmit`: Spark standalone does not support cluster deploy mode for Python and R applications.
 - The application jar, `jars` and `appFiles` must be URIs visible to every node of the cluster (`hdfs://`, `https://`, `s3a://`, or `file://` for a path present on every node), not Kestra internal storage URIs, since the driver runs on a Spark worker.
 

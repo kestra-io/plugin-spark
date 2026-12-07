@@ -1,12 +1,17 @@
 package io.kestra.plugin.spark.resume;
 
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.net.ConnectException;
+import java.net.NoRouteToHostException;
+import java.net.Proxy;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.Optional;
 import java.util.concurrent.CancellationException;
@@ -25,6 +30,9 @@ import io.kestra.core.http.HttpRequest;
 import io.kestra.core.http.client.HttpClient;
 import io.kestra.core.http.client.HttpClientException;
 import io.kestra.core.http.client.configurations.HttpConfiguration;
+import io.kestra.core.http.client.configurations.ProxyConfiguration;
+import io.kestra.core.http.client.configurations.TimeoutConfiguration;
+import io.kestra.core.models.property.Property;
 import io.kestra.core.runners.RunContext;
 import io.kestra.core.serializers.JacksonMapper;
 
@@ -38,15 +46,57 @@ public class StandaloneRestClient implements AutoCloseable {
     static final int MAX_BODY_BYTES = 1024 * 1024;
     static final int MAX_BODY_IN_MESSAGE = 500;
 
+    private static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(10);
+    private static final Duration READ_IDLE_TIMEOUT = Duration.ofSeconds(30);
+
     private final URI submissionsUri;
     private final HttpClient httpClient;
+    // Basic credentials of the proxy, sent preemptively on the create call of an http:// target only
+    private final String proxyAuthorization;
 
     /**
-     * @param configuration timeouts and proxy of the connection, it must set {@code allowFailed} as HTTP errors are analyzed here
+     * @param proxy HTTP proxy to go through, or {@code null} to contact the Master directly
      */
-    public StandaloneRestClient(RunContext runContext, HttpConfiguration configuration, String restUrl) throws IllegalVariableEvaluationException {
+    public StandaloneRestClient(RunContext runContext, ProxyConfiguration proxy, String restUrl) throws IllegalVariableEvaluationException {
+        this(runContext, proxy, restUrl, READ_IDLE_TIMEOUT);
+    }
+
+    StandaloneRestClient(RunContext runContext, ProxyConfiguration proxy, String restUrl, Duration readIdleTimeout) throws IllegalVariableEvaluationException {
         this.submissionsUri = URI.create(stripTrailingSlash(restUrl) + "/" + PROTOCOL_VERSION + "/submissions/");
-        this.httpClient = new HttpClient(runContext, configuration);
+        this.proxyAuthorization = proxyAuthorization(runContext, proxy, submissionsUri);
+        this.httpClient = new HttpClient(
+            runContext,
+            HttpConfiguration.builder()
+                .proxy(proxy)
+                .timeout(
+                    TimeoutConfiguration.builder()
+                        .connectTimeout(Property.ofValue(CONNECT_TIMEOUT))
+                        .readIdleTimeout(Property.ofValue(readIdleTimeout))
+                        .build()
+                )
+                // a redirect would send the create call to another host, or turn it into a GET
+                .followRedirects(Property.ofValue(false))
+                // HTTP errors are analyzed here
+                .allowFailed(Property.ofValue(true))
+                .build()
+        );
+    }
+
+    // Preemptive because the create body is not repeatable, so Apache cannot answer a 407 challenge. Never for https:// as the header would travel inside the tunnel to the Master.
+    static String proxyAuthorization(RunContext runContext, ProxyConfiguration proxy, URI target) throws IllegalVariableEvaluationException {
+        if (proxy == null || !"http".equalsIgnoreCase(target.getScheme())) {
+            return null;
+        }
+
+        var address = runContext.render(proxy.getAddress()).as(String.class).filter(value -> !value.isBlank());
+        var type = runContext.render(proxy.getType()).as(Proxy.Type.class).orElse(Proxy.Type.DIRECT);
+        var username = runContext.render(proxy.getUsername()).as(String.class);
+        var password = runContext.render(proxy.getPassword()).as(String.class);
+        if (address.isEmpty() || type != Proxy.Type.HTTP || username.isEmpty() || password.isEmpty()) {
+            return null;
+        }
+
+        return "Basic " + Base64.getEncoder().encodeToString((username.get() + ":" + password.get()).getBytes(StandardCharsets.UTF_8));
     }
 
     /**
@@ -62,17 +112,22 @@ public class StandaloneRestClient implements AutoCloseable {
         body.put("sparkProperties", submission.sparkProperties());
         body.put("environmentVariables", submission.environmentVariables());
 
-        var request = HttpRequest.builder()
+        // Non-repeatable on purpose (a stream, not a string): Apache never resends a non-repeatable entity, so the create call is never retried
+        var requestBuilder = HttpRequest.builder()
             .uri(submissionsUri.resolve("create"))
             .method("POST")
             .body(
-                HttpRequest.StringRequestBody.builder()
+                HttpRequest.InputStreamRequestBody.builder()
                     .contentType("application/json")
                     .charset(StandardCharsets.UTF_8)
-                    .content(MAPPER.writeValueAsString(body))
+                    .content(new ByteArrayInputStream(MAPPER.writeValueAsBytes(body)))
                     .build()
-            )
-            .build();
+            );
+        if (proxyAuthorization != null) {
+            requestBuilder.addHeader("Proxy-Authorization", proxyAuthorization);
+        }
+
+        var request = requestBuilder.build();
 
         var response = send(request, "CreateSubmissionResponse");
         var submissionId = text(response, "submissionId");
@@ -126,9 +181,9 @@ public class StandaloneRestClient implements AutoCloseable {
         var body = new String(bytes, 0, Math.min(bytes.length, MAX_BODY_BYTES), StandardCharsets.UTF_8);
 
         if (status == 407) {
-            // never include the proxy configuration here: it holds the credentials
+            // never include the proxy configuration here, it holds the credentials
             throw new NotDeliveredException(
-                "Proxy authentication failed for the Spark Master REST API at " + request.getUri() + " (HTTP 407): check the `proxy` username and password."
+                "Proxy authentication failed for the Spark Master REST API at " + request.getUri() + " (HTTP 407). Check the `proxy` username and password."
             );
         }
 
@@ -164,12 +219,14 @@ public class StandaloneRestClient implements AutoCloseable {
     private record Captured(int status, byte[] body) {
     }
 
-    // The entity is closed once the consumer returns, so the bounded body is read inside it; an oversized one aborts the connection instead of draining it.
+    // The entity is closed once the consumer returns, so the bounded body is read inside it. An oversized one aborts the connection instead of draining it.
     private Captured execute(HttpRequest request) throws IOException, InterruptedException {
         var holder = new Captured[1];
+        var responseReceived = new boolean[1];
         try {
             httpClient.request(request, response ->
             {
+                responseReceived[0] = true;
                 try (var in = response.getBody()) {
                     var bytes = in == null ? new byte[0] : in.readNBytes(MAX_BODY_BYTES + 1);
                     holder[0] = new Captured(response.getStatus().getCode(), bytes);
@@ -185,19 +242,27 @@ public class StandaloneRestClient implements AutoCloseable {
         } catch (OversizedBodyException e) {
             // the body was captured before the abort
         } catch (HttpClientException e) {
-            throw classify(e);
+            throw classify(request.getUri(), e);
         } catch (IllegalVariableEvaluationException e) {
             throw new IllegalStateException("Unable to render the HTTP client configuration: " + e.getMessage(), e);
         } catch (UncheckedIOException e) {
-            throw classify(e.getCause());
+            throw classify(request.getUri(), e.getCause());
         } catch (CancellationException e) {
             // Apache cancels the connection lease when the thread is interrupted
             Thread.currentThread().interrupt();
             throw new InterruptedException("Interrupted while calling the Spark Master REST API");
+        } catch (IllegalArgumentException e) {
+            // e.g. a restUrl refused by the allow/deny lists of the HTTP client, raised before anything is sent
+            if (responseReceived[0]) {
+                throw e;
+            }
+            throw new NotDeliveredException(
+                "The request to the Spark Master REST API at " + request.getUri() + " was refused before being sent: " + message(e) + ". Check `restUrl`.", e
+            );
         } catch (RuntimeException e) {
             // the Kestra client wraps most IOExceptions (timeouts, unknown host...) in a RuntimeException
             if (hasIOExceptionCause(e)) {
-                throw classify(e);
+                throw classify(request.getUri(), e);
             }
             throw e;
         }
@@ -214,22 +279,23 @@ public class StandaloneRestClient implements AutoCloseable {
         return false;
     }
 
-    // Only failures that happen before the request is sent are NotDelivered: anything else (e.g. a read timeout) may have reached the Master
-    private static IOException classify(Throwable throwable) {
+    // Only failures that happen before the request is sent are NotDelivered, anything else (e.g. a read timeout) may have reached the Master
+    static IOException classify(URI uri, Throwable throwable) {
+        var notDelivered = false;
+        var root = throwable;
         for (var cause = throwable; cause != null; cause = cause.getCause()) {
-            if (
-                cause instanceof ConnectException || cause instanceof ConnectTimeoutException || cause instanceof UnknownHostException
-                    || cause instanceof SSLHandshakeException
-            ) {
-                return new NotDeliveredException(message(throwable), throwable);
-            }
+            root = cause;
+            notDelivered |= cause instanceof ConnectException || cause instanceof ConnectTimeoutException || cause instanceof UnknownHostException
+                || cause instanceof NoRouteToHostException || cause instanceof SSLHandshakeException;
         }
 
-        return throwable instanceof IOException io ? io : new IOException(message(throwable), throwable);
+        var message = "Unable to reach the Spark Master REST API at " + uri + ": " + message(root) + ". Check `restUrl` and `proxy`.";
+        return notDelivered ? new NotDeliveredException(message, throwable) : new IOException(message, throwable);
     }
 
     private static String message(Throwable throwable) {
-        return throwable.getMessage() != null ? throwable.getMessage() : throwable.getClass().getSimpleName();
+        var type = throwable.getClass().getSimpleName();
+        return throwable.getMessage() != null ? type + ": " + throwable.getMessage() : type;
     }
 
     private static String unexpected(HttpRequest request, int status, String detail) {

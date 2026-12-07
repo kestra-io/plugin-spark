@@ -1,16 +1,17 @@
 package io.kestra.plugin.spark.resume;
 
 import java.io.IOException;
+import java.net.NoRouteToHostException;
 import java.net.Proxy;
+import java.net.URI;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 
+import org.apache.hc.client5.http.ConnectTimeoutException;
 import org.junit.jupiter.api.Test;
 
-import io.kestra.core.http.client.configurations.HttpConfiguration;
 import io.kestra.core.http.client.configurations.ProxyConfiguration;
-import io.kestra.core.http.client.configurations.TimeoutConfiguration;
 import io.kestra.core.junit.annotations.KestraTest;
 import io.kestra.core.models.property.Property;
 import io.kestra.core.runners.RunContextFactory;
@@ -34,7 +35,7 @@ class StandaloneRestClientTest {
 
     @Test
     void createSendsTheSparkSubmitProtocolMessage() throws Exception {
-        try (var master = new StubSparkMaster(); var client = new StandaloneRestClient(runContextFactory.of(), config(null, null), master.url() + "/")) {
+        try (var master = new StubSparkMaster(); var client = client(master.url() + "/", null, null)) {
             var submissionId = client.create(
                 new ClusterSubmission(
                     "file:///opt/app.jar",
@@ -61,7 +62,7 @@ class StandaloneRestClientTest {
 
     @Test
     void createFailsWhenTheMasterRejectsTheSubmission() throws Exception {
-        try (var master = new StubSparkMaster(); var client = new StandaloneRestClient(runContextFactory.of(), config(null, null), master.url())) {
+        try (var master = new StubSparkMaster(); var client = client(master.url(), null, null)) {
             master.rejectCreate = true;
 
             var exception = assertThrows(StandaloneRestClient.SubmissionRejectedException.class, () -> client.create(SUBMISSION));
@@ -71,7 +72,7 @@ class StandaloneRestClientTest {
 
     @Test
     void sparkErrorResponseIsAnUnexpectedResponse() throws Exception {
-        try (var master = new StubSparkMaster(); var client = new StandaloneRestClient(runContextFactory.of(), config(null, null), master.url())) {
+        try (var master = new StubSparkMaster(); var client = client(master.url(), null, null)) {
             master.errorOnCreate = true;
 
             var exception = assertThrows(StandaloneRestClient.UnexpectedResponseException.class, () -> client.create(SUBMISSION));
@@ -82,7 +83,7 @@ class StandaloneRestClientTest {
 
     @Test
     void gatewayTimeoutIsNotAnUnexpectedResponse() throws Exception {
-        try (var master = new StubSparkMaster(); var client = new StandaloneRestClient(runContextFactory.of(), config(null, null), master.url())) {
+        try (var master = new StubSparkMaster(); var client = client(master.url(), null, null)) {
             master.gatewayTimeoutOnCreate = true;
 
             // a proxy may have forwarded the request, so whether a driver exists stays unknown
@@ -94,7 +95,7 @@ class StandaloneRestClientTest {
 
     @Test
     void anotherServiceIsAnUnexpectedResponseWithATruncatedBody() throws Exception {
-        try (var master = new StubSparkMaster(); var client = new StandaloneRestClient(runContextFactory.of(), config(null, null), master.url() + "/long-html")) {
+        try (var master = new StubSparkMaster(); var client = client(master.url() + "/long-html", null, null)) {
             var exception = assertThrows(StandaloneRestClient.UnexpectedResponseException.class, () -> client.status(StubSparkMaster.SUBMISSION_ID));
 
             assertThat(exception.getMessage(), containsString("HTTP 404"));
@@ -105,7 +106,7 @@ class StandaloneRestClientTest {
 
     @Test
     void oversizedBodyIsAnUnexpectedResponse() throws Exception {
-        try (var master = new StubSparkMaster(); var client = new StandaloneRestClient(runContextFactory.of(), config(null, null), master.url() + "/huge")) {
+        try (var master = new StubSparkMaster(); var client = client(master.url() + "/huge", null, null)) {
             var exception = assertThrows(StandaloneRestClient.UnexpectedResponseException.class, () -> client.status(StubSparkMaster.SUBMISSION_ID));
 
             assertThat(exception.getMessage(), containsString("larger than"));
@@ -126,7 +127,7 @@ class StandaloneRestClientTest {
 
     @Test
     void statusParsesTheDriverState() throws Exception {
-        try (var master = new StubSparkMaster().states("RUNNING"); var client = new StandaloneRestClient(runContextFactory.of(), config(null, null), master.url())) {
+        try (var master = new StubSparkMaster().states("RUNNING"); var client = client(master.url(), null, null)) {
             var status = client.status(StubSparkMaster.SUBMISSION_ID);
 
             assertThat(status.found(), is(true));
@@ -138,14 +139,14 @@ class StandaloneRestClientTest {
 
     @Test
     void statusMapsAnUnknownStateToUnknown() throws Exception {
-        try (var master = new StubSparkMaster().states("SOME_FUTURE_STATE"); var client = new StandaloneRestClient(runContextFactory.of(), config(null, null), master.url())) {
+        try (var master = new StubSparkMaster().states("SOME_FUTURE_STATE"); var client = client(master.url(), null, null)) {
             assertThat(client.status(StubSparkMaster.SUBMISSION_ID).state(), is(DriverState.UNKNOWN));
         }
     }
 
     @Test
     void statusReportsAnUnknownDriver() throws Exception {
-        try (var master = new StubSparkMaster(); var client = new StandaloneRestClient(runContextFactory.of(), config(null, null), master.url())) {
+        try (var master = new StubSparkMaster(); var client = client(master.url(), null, null)) {
             master.driverFound = false;
 
             var status = client.status(StubSparkMaster.SUBMISSION_ID);
@@ -156,7 +157,7 @@ class StandaloneRestClientTest {
 
     @Test
     void killRequestsTheDriverKill() throws Exception {
-        try (var master = new StubSparkMaster(); var client = new StandaloneRestClient(runContextFactory.of(), config(null, null), master.url())) {
+        try (var master = new StubSparkMaster(); var client = client(master.url(), null, null)) {
             assertThat(client.kill(StubSparkMaster.SUBMISSION_ID), is(true));
             assertThat(master.killRequests, contains(StubSparkMaster.SUBMISSION_ID));
         }
@@ -244,6 +245,127 @@ class StandaloneRestClientTest {
     }
 
     @Test
+    void createIsNeverResentAfterA503() throws Exception {
+        try (var master = new StubSparkMaster(); var client = client(master.url(), null, null)) {
+            master.serviceUnavailableOnCreate.set(1);
+
+            assertThrows(StandaloneRestClient.UnexpectedResponseException.class, () -> client.create(SUBMISSION));
+
+            // Apache would have retried the 503 with a repeatable body, creating a second driver
+            assertThat(master.createBodies, hasSize(1));
+        }
+    }
+
+    @Test
+    void createIsNeverResentAfterA503ThroughAProxy() throws Exception {
+        try (var master = new StubSparkMaster(); var proxy = new StubBasicAuthProxy("kestra", "s3cr3t-pass")) {
+            master.serviceUnavailableOnCreate.set(1);
+
+            try (var client = client(master.url(), proxy(proxy, "kestra", "s3cr3t-pass"), null)) {
+                assertThrows(StandaloneRestClient.UnexpectedResponseException.class, () -> client.create(SUBMISSION));
+            }
+
+            assertThat(master.createBodies, hasSize(1));
+        }
+    }
+
+    @Test
+    void redirectIsNotFollowed() throws Exception {
+        try (var master = new StubSparkMaster(); var client = client(master.url() + "/redirect", null, null)) {
+            var exception = assertThrows(StandaloneRestClient.UnexpectedResponseException.class, () -> client.create(SUBMISSION));
+
+            assertThat(exception.getMessage(), containsString("HTTP 307"));
+            assertThat(master.createBodies, empty());
+        }
+    }
+
+    @Test
+    void createOverHttpAnswersTheProxyChallengePreemptively() throws Exception {
+        try (var master = new StubSparkMaster(); var proxy = new StubBasicAuthProxy("kestra", "s3cr3t-pass")) {
+            try (var client = client(master.url(), proxy(proxy, "kestra", "s3cr3t-pass"), null)) {
+                assertThat(client.create(SUBMISSION), is(StubSparkMaster.SUBMISSION_ID));
+            }
+
+            assertThat(master.createBodies, hasSize(1));
+            assertThat(proxy.relayed, contains("POST /v1/submissions/create"));
+            // the header was sent with the first request, so the proxy never had to challenge
+            assertThat(proxy.refused, empty());
+        }
+    }
+
+    @Test
+    void connectTunnelWithRightCredentialsIsEstablished() throws Exception {
+        try (var master = new StubSparkMaster(); var proxy = new StubBasicAuthProxy("kestra", "s3cr3t-pass")) {
+            // the stub master does not speak TLS, so the handshake fails once the tunnel is open
+            var httpsUrl = master.url().replace("http://", "https://");
+            try (var client = client(httpsUrl, proxy(proxy, "kestra", "s3cr3t-pass"), null)) {
+                assertThrows(IOException.class, () -> client.create(SUBMISSION));
+            }
+
+            assertThat(proxy.refused, everyItem(startsWith("CONNECT ")));
+            assertThat(proxy.relayed, contains(startsWith("CONNECT ")));
+            assertThat(master.createBodies, empty());
+        }
+    }
+
+    @Test
+    void proxyCredentialsAreOnlySentPreemptivelyToHttpTargets() throws Exception {
+        var runContext = runContextFactory.of();
+        var proxy = ProxyConfiguration.builder()
+            .type(Property.ofValue(Proxy.Type.HTTP))
+            .address(Property.ofValue("localhost"))
+            .port(Property.ofValue(3128))
+            .username(Property.ofValue("kestra"))
+            .password(Property.ofValue("s3cr3t-pass"))
+            .build();
+
+        assertThat(StandaloneRestClient.proxyAuthorization(runContext, proxy, URI.create("http://master:6066/")), is("Basic a2VzdHJhOnMzY3IzdC1wYXNz"));
+        // inside the CONNECT tunnel the header would reach the Master
+        assertThat(StandaloneRestClient.proxyAuthorization(runContext, proxy, URI.create("https://master:6066/")), nullValue());
+        assertThat(StandaloneRestClient.proxyAuthorization(runContext, null, URI.create("http://master:6066/")), nullValue());
+        assertThat(
+            StandaloneRestClient.proxyAuthorization(
+                runContext, ProxyConfiguration.builder().username(Property.ofValue("kestra")).password(Property.ofValue("s3cr3t-pass")).build(), URI.create("http://master:6066/")
+            ), nullValue()
+        );
+    }
+
+    @Test
+    void noRouteToHostIsNotDelivered() {
+        var uri = URI.create("http://spark-master:6066/v1/submissions/create");
+
+        assertThat(StandaloneRestClient.classify(uri, new NoRouteToHostException("No route to host")), instanceOf(StandaloneRestClient.NotDeliveredException.class));
+        assertThat(
+            StandaloneRestClient.classify(uri, new RuntimeException("wrapped", new NoRouteToHostException("No route to host"))),
+            instanceOf(StandaloneRestClient.NotDeliveredException.class)
+        );
+    }
+
+    @Test
+    void unreachableMasterMessageNamesTheUrlAndWhatToCheck() {
+        var uri = URI.create("http://spark-master:6066/v1/submissions/create");
+
+        var exception = StandaloneRestClient.classify(uri, new RuntimeException(new ConnectTimeoutException("Connect to spark-master:6066 timed out")));
+
+        assertThat(exception, instanceOf(StandaloneRestClient.NotDeliveredException.class));
+        assertThat(exception.getMessage(), containsString(uri.toString()));
+        assertThat(exception.getMessage(), containsString("Connect to spark-master:6066 timed out"));
+        assertThat(exception.getMessage(), containsString("Check `restUrl` and `proxy`"));
+        assertThat(exception.getMessage(), not(containsString("org.apache")));
+        assertThat(exception.getCause(), notNullValue());
+    }
+
+    @Test
+    void refusedConnectionMessageNamesTheUrl() throws Exception {
+        try (var client = client("http://localhost:1", null, null)) {
+            var exception = assertThrows(StandaloneRestClient.NotDeliveredException.class, () -> client.create(SUBMISSION));
+
+            assertThat(exception.getMessage(), containsString("http://localhost:1/v1/submissions/create"));
+            assertThat(exception.getMessage(), containsString("`restUrl` and `proxy`"));
+        }
+    }
+
+    @Test
     void readTimeoutIsAnUnknownOutcome() throws Exception {
         try (var master = new StubSparkMaster()) {
             master.createDelayMillis = 4_000;
@@ -257,7 +379,7 @@ class StandaloneRestClientTest {
     }
 
     private StandaloneRestClient client(String restUrl, ProxyConfiguration proxy, Duration readIdleTimeout) throws Exception {
-        return new StandaloneRestClient(runContextFactory.of(), config(proxy, readIdleTimeout), restUrl);
+        return new StandaloneRestClient(runContextFactory.of(), proxy, restUrl, readIdleTimeout == null ? Duration.ofSeconds(30) : readIdleTimeout);
     }
 
     private static ProxyConfiguration proxy(StubBasicAuthProxy proxy, String username, String password) {
@@ -267,19 +389,6 @@ class StandaloneRestClientTest {
             .port(Property.ofValue(proxy.port()))
             .username(username == null ? null : Property.ofValue(username))
             .password(password == null ? null : Property.ofValue(password))
-            .build();
-    }
-
-    static HttpConfiguration config(ProxyConfiguration proxy, Duration readIdleTimeout) {
-        return HttpConfiguration.builder()
-            .proxy(proxy)
-            .timeout(
-                TimeoutConfiguration.builder()
-                    .connectTimeout(Property.ofValue(Duration.ofSeconds(10)))
-                    .readIdleTimeout(Property.ofValue(readIdleTimeout == null ? Duration.ofSeconds(30) : readIdleTimeout))
-                    .build()
-            )
-            .allowFailed(Property.ofValue(true))
             .build();
     }
 }

@@ -26,9 +26,7 @@ import org.slf4j.Logger;
 import com.fasterxml.jackson.annotation.JsonIgnore;
 
 import io.kestra.core.exceptions.IllegalVariableEvaluationException;
-import io.kestra.core.http.client.configurations.HttpConfiguration;
 import io.kestra.core.http.client.configurations.ProxyConfiguration;
-import io.kestra.core.http.client.configurations.TimeoutConfiguration;
 import io.kestra.core.models.annotations.PluginProperty;
 import io.kestra.core.models.property.Property;
 import io.kestra.core.models.tasks.RunnableTask;
@@ -67,8 +65,6 @@ public abstract class AbstractSubmit extends Task implements RunnableTask<Script
     // How long the Master REST API may stay unreachable while polling
     private static final Duration STATUS_ERROR_TOLERANCE = Duration.ofMinutes(5);
     private static final Duration MIN_POLL_INTERVAL = Duration.ofSeconds(1);
-    private static final Duration REST_CONNECT_TIMEOUT = Duration.ofSeconds(10);
-    private static final Duration REST_READ_IDLE_TIMEOUT = Duration.ofSeconds(30);
 
     @Schema(
         title = "Set Spark master endpoint",
@@ -212,9 +208,10 @@ public abstract class AbstractSubmit extends Task implements RunnableTask<Script
         description = """
             Used when `resume` is true: the calls to `restUrl` go through this proxy. Only `HTTP` proxies are \
             supported, so `type: HTTP` and `port` must be set along with `address`. `username` and `password` enable \
-            Basic proxy authentication; set both or none. When unset, the Master is contacted directly and the JVM \
+            Basic proxy authentication and must be set together. When unset, the Master is contacted directly and the JVM \
             `http(s).proxyHost` system properties are not used. A task run that is resumed re-attaches to its driver \
-            with the current `proxy`.""",
+            with the current `proxy`. The create call is never retried automatically, so a failed create never \
+            submits a second driver.""",
         example = """
             proxy:
               type: HTTP
@@ -266,12 +263,6 @@ public abstract class AbstractSubmit extends Task implements RunnableTask<Script
     @ToString.Exclude
     @EqualsAndHashCode.Exclude
     private transient volatile RunContext runContext;
-
-    @JsonIgnore
-    @Getter(AccessLevel.NONE)
-    @ToString.Exclude
-    @EqualsAndHashCode.Exclude
-    private transient volatile HttpConfiguration restHttpConfiguration;
 
     abstract protected void configure(RunContext runContext, SparkLauncher spark) throws Exception;
 
@@ -374,17 +365,6 @@ public abstract class AbstractSubmit extends Task implements RunnableTask<Script
         var submission = this.clusterSubmission(runContext);
         this.validateProxy(runContext);
         this.runContext = runContext;
-        this.restHttpConfiguration = HttpConfiguration.builder()
-            .proxy(this.proxy)
-            .timeout(
-                TimeoutConfiguration.builder()
-                    .connectTimeout(Property.ofValue(REST_CONNECT_TIMEOUT))
-                    .readIdleTimeout(Property.ofValue(REST_READ_IDLE_TIMEOUT))
-                    .build()
-            )
-            // HTTP errors are analyzed by the REST client
-            .allowFailed(Property.ofValue(true))
-            .build();
 
         var store = new ResumeStateStore(runContext);
         var previous = store.get();
@@ -419,7 +399,7 @@ public abstract class AbstractSubmit extends Task implements RunnableTask<Script
             }
 
             // the client is built first: its configuration errors must not leave a PENDING record
-            try (var client = new StandaloneRestClient(runContext, this.restHttpConfiguration, driverRestUrl)) {
+            try (var client = new StandaloneRestClient(runContext, this.proxy, driverRestUrl)) {
                 store.put(ResumeRecord.pending(driverRestUrl));
                 submissionId = this.submit(store, client, submission);
                 // a kill during the request leaves the flag set, and storages such as S3 fail the write when it is
@@ -466,7 +446,7 @@ public abstract class AbstractSubmit extends Task implements RunnableTask<Script
         }
 
         DriverStatus status;
-        try (var client = new StandaloneRestClient(this.runContext, this.restHttpConfiguration, driverRestUrl)) {
+        try (var client = new StandaloneRestClient(this.runContext, this.proxy, driverRestUrl)) {
             status = this.waitForDriver(logger, client, submissionId, rPollInterval, store, namespace);
         } catch (InterruptedException e) {
             if (this.killed.get()) {
@@ -624,7 +604,7 @@ public abstract class AbstractSubmit extends Task implements RunnableTask<Script
         var logger = this.runLogger;
         // the task thread may already be interrupted by the worker, which would cancel the request
         var wasInterrupted = Thread.interrupted();
-        try (var client = new StandaloneRestClient(this.runContext, this.restHttpConfiguration, driverRestUrl)) {
+        try (var client = new StandaloneRestClient(this.runContext, this.proxy, driverRestUrl)) {
             if (client.kill(submissionId)) {
                 logger.info("Spark driver '{}' killed", submissionId);
             } else {
