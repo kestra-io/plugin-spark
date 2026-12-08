@@ -44,7 +44,7 @@ class AbstractSubmitTest {
     @Test
     void existingYamlStillBinds() throws Exception {
         var task = JacksonMapper.ofYaml().readValue("""
-            id: submit
+            id: %s
             type: io.kestra.plugin.spark.JarSubmit
             master: local[*]
             mainClass: spark.samples.App
@@ -55,7 +55,7 @@ class AbstractSubmitTest {
             containerImage: custom:2
             env:
               MY_VAR: value
-            """, JarSubmit.class);
+            """.formatted(IdUtils.create()), JarSubmit.class);
         var runContext = runContextFactory.of(Map.of());
 
         assertThat(modelValidator.isValid(task).isEmpty(), is(true));
