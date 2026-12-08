@@ -10,6 +10,7 @@ import org.junit.jupiter.api.Test;
 
 import io.kestra.core.junit.annotations.KestraTest;
 import io.kestra.core.models.property.Property;
+import io.kestra.core.models.tasks.NamespaceFiles;
 import io.kestra.core.models.tasks.RunnableTaskException;
 import io.kestra.core.models.validations.ModelValidator;
 import io.kestra.core.runners.RunContextFactory;
@@ -59,7 +60,7 @@ class AbstractSubmitTest {
         var runContext = runContextFactory.of(Map.of());
 
         assertThat(modelValidator.isValid(task).isEmpty(), is(true));
-        assertThat(runContext.render(task.getRunnerType()).as(RunnerType.class).orElseThrow(() -> new IllegalStateException("`runner` did not bind")), is(RunnerType.PROCESS));
+        assertThat(task.getRunner(), is(RunnerType.PROCESS));
         assertThat(task.getDocker().getImage(), is("custom:1"));
         assertThat(runContext.render(task.getContainerImage()).as(String.class).orElseThrow(() -> new IllegalStateException("`containerImage` did not bind")), is("custom:2"));
         assertThat(runContext.render(task.getEnv()).asMap(String.class, String.class), is(Map.of("MY_VAR", "value")));
@@ -102,22 +103,29 @@ class AbstractSubmitTest {
     }
 
     @Test
-    void resumeRejectsInputFiles() throws Exception {
-        var task = JarSubmit.builder()
-            .id(IdUtils.create())
-            .type(JarSubmit.class.getName())
-            .master(Property.ofValue("spark://localhost:7077"))
-            .deployMode(Property.ofValue(AbstractSubmit.DeployMode.CLUSTER))
-            .resume(Property.ofValue(true))
-            .mainClass(Property.ofValue("spark.samples.App"))
-            .mainResource(Property.ofValue("https://example.com/app.jar"))
-            .inputFiles(Map.of("data.csv", "a,b"))
-            .build();
-        var runContext = TestsUtils.mockRunContext(runContextFactory, task, Map.of());
+    void resumeRejectsTaskRunnerOnlyProperties() throws Exception {
+        for (var property : List.of("beforeCommands", "inputFiles", "namespaceFiles", "outputFiles")) {
+            var builder = JarSubmit.builder()
+                .id(IdUtils.create())
+                .type(JarSubmit.class.getName())
+                .master(Property.ofValue("spark://localhost:7077"))
+                .deployMode(Property.ofValue(AbstractSubmit.DeployMode.CLUSTER))
+                .resume(Property.ofValue(true))
+                .mainClass(Property.ofValue("spark.samples.App"))
+                .mainResource(Property.ofValue("https://example.com/app.jar"));
+            switch (property) {
+                case "beforeCommands" -> builder.beforeCommands(Property.ofValue(List.of("echo prepared")));
+                case "inputFiles" -> builder.inputFiles(Map.of("data.csv", "a,b"));
+                case "namespaceFiles" -> builder.namespaceFiles(NamespaceFiles.builder().build());
+                default -> builder.outputFiles(Property.ofValue(List.of("out.csv")));
+            }
+            var task = builder.build();
+            var runContext = TestsUtils.mockRunContext(runContextFactory, task, Map.of());
 
-        var error = assertThrows(IllegalArgumentException.class, () -> task.run(runContext));
+            var error = assertThrows(IllegalArgumentException.class, () -> task.run(runContext), "`%s` was not rejected".formatted(property));
 
-        assertThat(error.getMessage(), containsString("not supported with `resume: true`"));
+            assertThat(error.getMessage(), containsString("not supported with `resume: true`"));
+        }
     }
 
     private JarSubmit fakeSubmit(List<String> beforeCommands) throws Exception {

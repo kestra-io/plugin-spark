@@ -26,7 +26,6 @@ import org.apache.spark.launcher.SparkLauncher;
 import org.slf4j.Logger;
 
 import com.fasterxml.jackson.annotation.JsonIgnore;
-import com.fasterxml.jackson.annotation.JsonProperty;
 
 import io.kestra.core.exceptions.IllegalVariableEvaluationException;
 import io.kestra.core.models.annotations.PluginProperty;
@@ -36,7 +35,6 @@ import io.kestra.core.models.tasks.runners.TaskRunner;
 import io.kestra.core.runners.RunContext;
 import io.kestra.plugin.scripts.exec.AbstractExecScript;
 import io.kestra.plugin.scripts.exec.scripts.models.DockerOptions;
-import io.kestra.plugin.scripts.exec.scripts.models.RunnerType;
 import io.kestra.plugin.scripts.exec.scripts.models.ScriptOutput;
 import io.kestra.plugin.scripts.runner.docker.Docker;
 import io.kestra.plugin.spark.resume.ClusterSubmission;
@@ -129,24 +127,8 @@ public abstract class AbstractSubmit extends AbstractExecScript implements Runna
     private Property<String> sparkSubmitPath = Property.ofValue("/opt/spark/bin/spark-submit");
 
     @Schema(
-        title = "Execution engine (deprecated)",
-        description = "Deprecated; use taskRunner instead. Defaults to RunnerType.DOCKER when specified."
-    )
-    @PluginProperty(group = "execution")
-    @Deprecated
-    @JsonProperty("runner")
-    protected Property<RunnerType> runnerType;
-
-    // Core has its own non-Property `runner`, kept null so YAML `runner` only binds to runnerType
-    @Override
-    @JsonIgnore
-    public RunnerType getRunner() {
-        return null;
-    }
-
-    @Schema(
         title = "Docker runner options (deprecated)",
-        description = "Deprecated in favor of taskRunner; only applied when using the legacy runner property."
+        description = "Deprecated in favor of taskRunner; only applied on Kestra 1.3 and ignored on 2.0+."
     )
     @PluginProperty(group = "execution")
     @Deprecated
@@ -302,9 +284,7 @@ public abstract class AbstractSubmit extends AbstractExecScript implements Runna
         commandsArgs.addAll(((KestraSparkLauncher) spark).getCommands());
 
         // the same env as the launcher and the resume submission
-        var commandsWrapper = this.commands(runContext)
-            .withEnv(rEnv)
-            .withRunnerType(runContext.render(this.runnerType).as(RunnerType.class).orElse(RunnerType.DOCKER));
+        var commandsWrapper = this.commands(runContext).withEnv(rEnv);
 
         if (this.getBeforeCommands() == null) {
             return commandsWrapper.withCommands(Property.ofValue(commandsArgs)).run();

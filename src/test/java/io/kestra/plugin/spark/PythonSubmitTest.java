@@ -42,7 +42,7 @@ class PythonSubmitTest {
             .id("unit-test")
             .type(JarSubmit.class.getName())
             .master(Property.ofValue("spark://localhost:37077"))
-            .runnerType(Property.ofValue(RunnerType.DOCKER))
+            .runner(RunnerType.DOCKER)
             .docker(
                 DockerOptions.builder()
                     .entryPoint(List.of(""))
