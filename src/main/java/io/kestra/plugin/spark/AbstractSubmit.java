@@ -182,8 +182,8 @@ public abstract class AbstractSubmit extends AbstractExecScript implements Runna
             the `JarSubmit` task (Spark standalone does not support cluster deploy mode for Python and R \
             applications). The application jar and any `jars` or `appFiles` must be URIs visible to every node of the \
             cluster (for example `hdfs://`, `https://`, `s3a://`, or `file://` for a path present on every node), \
-            as the driver runs on a Spark worker. The task runner is not used in this mode, so `beforeCommands` and \
-            `outputFiles` are rejected, `durable` has no effect, and the driver output stays in the Spark worker logs.
+            as the driver runs on a Spark worker. The task runner is not used in this mode, so `beforeCommands`, \
+            `inputFiles`, `namespaceFiles` and `outputFiles` are rejected, `durable` has no effect, and the driver output stays in the Spark worker logs.
 
             Killing the execution, or reaching the task `timeout`, kills the driver. Resuming prevents a duplicate \
             submission, not duplicate writes made by the application itself: keep writes idempotent.
@@ -251,10 +251,6 @@ public abstract class AbstractSubmit extends AbstractExecScript implements Runna
 
     @Override
     protected DockerOptions injectDefaults(RunContext runContext, DockerOptions original) {
-        if (original == null) {
-            return null;
-        }
-
         var builder = original.toBuilder();
         if (original.getImage() == null) {
             builder.image(DEFAULT_IMAGE);
@@ -269,7 +265,8 @@ public abstract class AbstractSubmit extends AbstractExecScript implements Runna
             return this.runResumable(runContext);
         }
 
-        SparkLauncher spark = new KestraSparkLauncher(this.envs(runContext))
+        var rEnv = this.envs(runContext);
+        var spark = new KestraSparkLauncher(rEnv)
             .setMaster(runContext.render(master).as(String.class).orElseThrow())
             .setVerbose(runContext.render(verbose).as(Boolean.class).orElse(false));
 
@@ -306,7 +303,7 @@ public abstract class AbstractSubmit extends AbstractExecScript implements Runna
 
         // the same env as the launcher and the resume submission
         var commandsWrapper = this.commands(runContext)
-            .withEnv(this.envs(runContext))
+            .withEnv(rEnv)
             .withRunnerType(runContext.render(this.runnerType).as(RunnerType.class).orElse(RunnerType.DOCKER));
 
         if (this.getBeforeCommands() == null) {
@@ -329,9 +326,9 @@ public abstract class AbstractSubmit extends AbstractExecScript implements Runna
         this.runLogger = logger;
 
         var rMaster = runContext.render(this.master).as(String.class).filter(value -> !value.isBlank()).orElseThrow(() -> renderedEmpty("master"));
-        if (this.getBeforeCommands() != null || this.getOutputFiles() != null) {
+        if (this.getBeforeCommands() != null || this.getOutputFiles() != null || this.getInputFiles() != null || this.getNamespaceFiles() != null) {
             throw new IllegalArgumentException(
-                "`beforeCommands` and `outputFiles` are not supported with `resume: true`, which submits the driver without the task runner."
+                "`beforeCommands`, `inputFiles`, `namespaceFiles` and `outputFiles` are not supported with `resume: true`, which submits the driver without the task runner."
             );
         }
 

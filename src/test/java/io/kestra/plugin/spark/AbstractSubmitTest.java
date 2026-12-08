@@ -11,6 +11,7 @@ import org.junit.jupiter.api.Test;
 import io.kestra.core.junit.annotations.KestraTest;
 import io.kestra.core.models.property.Property;
 import io.kestra.core.models.tasks.RunnableTaskException;
+import io.kestra.core.models.validations.ModelValidator;
 import io.kestra.core.runners.RunContextFactory;
 import io.kestra.core.serializers.JacksonMapper;
 import io.kestra.core.storages.StorageInterface;
@@ -37,6 +38,9 @@ class AbstractSubmitTest {
     @Inject
     private StorageInterface storageInterface;
 
+    @Inject
+    private ModelValidator modelValidator;
+
     @Test
     void existingYamlStillBinds() throws Exception {
         var task = JacksonMapper.ofYaml().readValue("""
@@ -54,6 +58,7 @@ class AbstractSubmitTest {
             """, JarSubmit.class);
         var runContext = runContextFactory.of(Map.of());
 
+        assertThat(modelValidator.isValid(task).isEmpty(), is(true));
         assertThat(runContext.render(task.getRunnerType()).as(RunnerType.class).orElseThrow(() -> new IllegalStateException("`runner` did not bind")), is(RunnerType.PROCESS));
         assertThat(task.getDocker().getImage(), is("custom:1"));
         assertThat(runContext.render(task.getContainerImage()).as(String.class).orElseThrow(() -> new IllegalStateException("`containerImage` did not bind")), is("custom:2"));
@@ -97,7 +102,7 @@ class AbstractSubmitTest {
     }
 
     @Test
-    void resumeRejectsBeforeCommands() throws Exception {
+    void resumeRejectsInputFiles() throws Exception {
         var task = JarSubmit.builder()
             .id(IdUtils.create())
             .type(JarSubmit.class.getName())
@@ -106,7 +111,7 @@ class AbstractSubmitTest {
             .resume(Property.ofValue(true))
             .mainClass(Property.ofValue("spark.samples.App"))
             .mainResource(Property.ofValue("https://example.com/app.jar"))
-            .beforeCommands(Property.ofValue(List.of("echo prepared")))
+            .inputFiles(Map.of("data.csv", "a,b"))
             .build();
         var runContext = TestsUtils.mockRunContext(runContextFactory, task, Map.of());
 
