@@ -30,6 +30,7 @@ Infrastructure dependencies (Docker Compose services):
 - `io.kestra.plugin.spark.PythonSubmit`
 - `io.kestra.plugin.spark.RSubmit`
 - `io.kestra.plugin.spark.SparkCLI`
+- `io.kestra.plugin.spark.AbstractSubmit` (base of the submit tasks, extends `AbstractExecScript` for `beforeCommands`, `outputFiles`, namespace files and `durable` on Kestra 2.1+)
 
 ### Project Structure
 

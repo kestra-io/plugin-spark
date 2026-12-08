@@ -60,7 +60,7 @@ class JarSubmitTest {
             .id("unit-test")
             .type(JarSubmit.class.getName())
             .master(Property.ofValue("spark://localhost:37077"))
-            .runner(Property.ofValue(RunnerType.DOCKER))
+            .runnerType(Property.ofValue(RunnerType.DOCKER))
             .docker(
                 DockerOptions.builder()
                     .entryPoint(List.of(""))
