@@ -128,7 +128,8 @@ public abstract class AbstractSubmit extends AbstractExecScript implements Runna
 
     @Schema(
         title = "Docker runner options (deprecated)",
-        description = "Deprecated in favor of taskRunner; only applied on Kestra 1.3 and ignored on 2.0+."
+        description = """
+            Deprecated in favor of `taskRunner`. Only applied on Kestra 1.3 and ignored on 2.0+."""
     )
     @PluginProperty(group = "execution")
     @Deprecated
