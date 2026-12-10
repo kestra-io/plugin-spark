@@ -18,6 +18,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Collectors;
 
 import org.apache.commons.io.IOUtils;
 import org.apache.spark.launcher.KestraSparkLauncher;
@@ -30,13 +31,11 @@ import io.kestra.core.exceptions.IllegalVariableEvaluationException;
 import io.kestra.core.models.annotations.PluginProperty;
 import io.kestra.core.models.property.Property;
 import io.kestra.core.models.tasks.RunnableTask;
-import io.kestra.core.models.tasks.Task;
 import io.kestra.core.models.tasks.runners.TaskRunner;
 import io.kestra.core.runners.RunContext;
+import io.kestra.plugin.scripts.exec.AbstractExecScript;
 import io.kestra.plugin.scripts.exec.scripts.models.DockerOptions;
-import io.kestra.plugin.scripts.exec.scripts.models.RunnerType;
 import io.kestra.plugin.scripts.exec.scripts.models.ScriptOutput;
-import io.kestra.plugin.scripts.exec.scripts.runners.CommandsWrapper;
 import io.kestra.plugin.scripts.runner.docker.Docker;
 import io.kestra.plugin.spark.resume.ClusterSubmission;
 import io.kestra.plugin.spark.resume.DriverState;
@@ -54,11 +53,12 @@ import lombok.experimental.SuperBuilder;
 import static io.kestra.core.utils.Rethrow.*;
 
 @SuperBuilder
-@ToString
+// callSuper = false keeps the inherited env out of toString, it can hold credentials
+@ToString(callSuper = false)
 @EqualsAndHashCode
 @Getter
 @NoArgsConstructor
-public abstract class AbstractSubmit extends Task implements RunnableTask<ScriptOutput> {
+public abstract class AbstractSubmit extends AbstractExecScript implements RunnableTask<ScriptOutput> {
     private static final String DEFAULT_IMAGE = "apache/spark:4.0.1-java21-r";
     private static final String SPARK_MASTER_PREFIX = "spark://";
     private static final int DEFAULT_REST_PORT = 6066;
@@ -127,22 +127,9 @@ public abstract class AbstractSubmit extends Task implements RunnableTask<Script
     private Property<String> sparkSubmitPath = Property.ofValue("/opt/spark/bin/spark-submit");
 
     @Schema(
-        title = "Environment variables for spark-submit",
-        description = "Rendered key/value pairs added to the submission process environment."
-    )
-    @PluginProperty(group = "execution")
-    protected Property<Map<String, String>> env;
-
-    @Schema(
-        title = "Execution engine (deprecated)",
-        description = "Deprecated; use taskRunner instead. Defaults to RunnerType.DOCKER when specified."
-    )
-    @PluginProperty(group = "execution")
-    protected Property<RunnerType> runner;
-
-    @Schema(
         title = "Docker runner options (deprecated)",
-        description = "Deprecated in favor of taskRunner; only applied when using the legacy runner property."
+        description = """
+            Deprecated in favor of `taskRunner`. Only applied on Kestra 1.3 and ignored on 2.0+."""
     )
     @PluginProperty(group = "execution")
     @Deprecated
@@ -161,9 +148,9 @@ public abstract class AbstractSubmit extends Task implements RunnableTask<Script
         title = "Container image for task runner",
         description = "Used when the task runner is container-based; defaults to `apache/spark:4.0.1-java21-r`."
     )
-    @PluginProperty(dynamic = true, group = "execution")
+    @PluginProperty(group = "execution")
     @Builder.Default
-    private String containerImage = DEFAULT_IMAGE;
+    private Property<String> containerImage = Property.ofValue(DEFAULT_IMAGE);
 
     @Schema(
         title = "Resume the Spark driver after a worker restart",
@@ -178,8 +165,8 @@ public abstract class AbstractSubmit extends Task implements RunnableTask<Script
             the `JarSubmit` task (Spark standalone does not support cluster deploy mode for Python and R \
             applications). The application jar and any `jars` or `appFiles` must be URIs visible to every node of the \
             cluster (for example `hdfs://`, `https://`, `s3a://`, or `file://` for a path present on every node), \
-            as the driver runs on a Spark worker. The task runner is not used in this mode, and the driver output \
-            stays in the Spark worker logs.
+            as the driver runs on a Spark worker. The task runner is not used in this mode, so `beforeCommands`, \
+            `inputFiles`, `namespaceFiles` and `outputFiles` are rejected, `durable` has no effect, and the driver output stays in the Spark worker logs.
 
             Killing the execution, or reaching the task `timeout`, kills the driver. Resuming prevents a duplicate \
             submission, not duplicate writes made by the application itself: keep writes idempotent.
@@ -245,11 +232,8 @@ public abstract class AbstractSubmit extends Task implements RunnableTask<Script
         );
     }
 
-    protected DockerOptions injectDefaults(DockerOptions original) {
-        if (original == null) {
-            return null;
-        }
-
+    @Override
+    protected DockerOptions injectDefaults(RunContext runContext, DockerOptions original) {
         var builder = original.toBuilder();
         if (original.getImage() == null) {
             builder.image(DEFAULT_IMAGE);
@@ -264,7 +248,8 @@ public abstract class AbstractSubmit extends Task implements RunnableTask<Script
             return this.runResumable(runContext);
         }
 
-        SparkLauncher spark = new KestraSparkLauncher(this.envs(runContext))
+        var rEnv = this.envs(runContext);
+        var spark = new KestraSparkLauncher(rEnv)
             .setMaster(runContext.render(master).as(String.class).orElseThrow())
             .setVerbose(runContext.render(verbose).as(Boolean.class).orElse(false));
 
@@ -299,13 +284,20 @@ public abstract class AbstractSubmit extends Task implements RunnableTask<Script
         commandsArgs.add(runContext.render(this.sparkSubmitPath).as(String.class).orElse("spark-submit"));
         commandsArgs.addAll(((KestraSparkLauncher) spark).getCommands());
 
-        return new CommandsWrapper(runContext)
-            .withEnv(this.envs(runContext))
-            .withRunnerType(runContext.render(this.runner).as(RunnerType.class).orElse(RunnerType.DOCKER))
-            .withDockerOptions(injectDefaults(this.getDocker()))
-            .withTaskRunner(this.taskRunner)
-            .withContainerImage(this.containerImage)
-            .withCommands(Property.ofValue(commandsArgs))
+        // the same env as the launcher and the resume submission
+        var commandsWrapper = this.commands(runContext).withEnv(rEnv);
+
+        if (this.getBeforeCommands() == null) {
+            return commandsWrapper.withCommands(Property.ofValue(commandsArgs)).run();
+        }
+
+        // core joins beforeCommands and commands into one shell script, so spark-submit must be a single quoted line
+        var commandLine = commandsArgs.stream().map(AbstractSubmit::shellQuote).collect(Collectors.joining(" "));
+        return commandsWrapper
+            .withInterpreter(this.getInterpreter())
+            .withBeforeCommands(this.getBeforeCommands())
+            .withBeforeCommandsWithOptions(true)
+            .withCommands(Property.ofValue(List.of(commandLine)))
             .run();
     }
 
@@ -315,6 +307,12 @@ public abstract class AbstractSubmit extends Task implements RunnableTask<Script
         this.runLogger = logger;
 
         var rMaster = runContext.render(this.master).as(String.class).filter(value -> !value.isBlank()).orElseThrow(() -> renderedEmpty("master"));
+        if (this.getBeforeCommands() != null || this.getOutputFiles() != null || this.getInputFiles() != null || this.getNamespaceFiles() != null) {
+            throw new IllegalArgumentException(
+                "`beforeCommands`, `inputFiles`, `namespaceFiles` and `outputFiles` are not supported with `resume: true`, which submits the driver without the task runner."
+            );
+        }
+
         var rDeployMode = runContext.render(this.deployMode).as(DeployMode.class).orElse(DeployMode.CLIENT);
         if (rDeployMode != DeployMode.CLUSTER) {
             throw new IllegalArgumentException(
@@ -496,6 +494,8 @@ public abstract class AbstractSubmit extends Task implements RunnableTask<Script
             return;
         }
 
+        super.kill();
+
         var submissionId = this.currentSubmissionId.get();
         var driverRestUrl = this.currentRestUrl;
         if (submissionId != null && driverRestUrl != null) {
@@ -593,6 +593,10 @@ public abstract class AbstractSubmit extends Task implements RunnableTask<Script
             }));
 
         return result;
+    }
+
+    private static String shellQuote(String value) {
+        return "'%s'".formatted(value.replace("'", "'\\''"));
     }
 
     protected String tempFile(RunContext runContext, String name, String url) throws IOException, URISyntaxException {
