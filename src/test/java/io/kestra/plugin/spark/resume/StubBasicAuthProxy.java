@@ -67,7 +67,9 @@ public class StubBasicAuthProxy implements AutoCloseable {
                     var separator = line.indexOf(':');
                     headers.put(line.substring(0, separator).trim().toLowerCase(), line.substring(separator + 1).trim());
                 }
-                var body = in.readNBytes(Integer.parseInt(headers.getOrDefault("content-length", "0")));
+                var body = "chunked".equalsIgnoreCase(headers.get("transfer-encoding"))
+                    ? readChunked(in)
+                    : in.readNBytes(Integer.parseInt(headers.getOrDefault("content-length", "0")));
 
                 var parts = requestLine.split(" ");
                 if ("CONNECT".equals(parts[0])) {
@@ -137,6 +139,30 @@ public class StubBasicAuthProxy implements AutoCloseable {
         out.write(response.toString().getBytes(StandardCharsets.UTF_8));
         out.write(body);
         out.flush();
+    }
+
+    private static byte[] readChunked(InputStream in) throws IOException {
+        var decoded = new ByteArrayOutputStream();
+        while (true) {
+            var sizeLine = readLine(in);
+            if (sizeLine == null) {
+                throw new IOException("Unexpected end of chunked body");
+            }
+
+            var size = Integer.parseInt(sizeLine.split(";")[0].trim(), 16);
+            if (size == 0) {
+                // trailers, up to the empty line
+                String trailer;
+                while ((trailer = readLine(in)) != null && !trailer.isEmpty()) {
+                    // ignored
+                }
+                return decoded.toByteArray();
+            }
+
+            decoded.write(in.readNBytes(size));
+            // CRLF closing the chunk
+            readLine(in);
+        }
     }
 
     private static String readLine(InputStream in) throws IOException {

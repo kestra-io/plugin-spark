@@ -3,7 +3,6 @@ package io.kestra.plugin.spark;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
-import java.net.Proxy;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.nio.file.Path;
@@ -208,8 +207,9 @@ public abstract class AbstractSubmit extends Task implements RunnableTask<Script
         description = """
             Used when `resume` is true: the calls to `restUrl` go through this proxy. Only `HTTP` proxies are \
             supported, so `type: HTTP` and `port` must be set along with `address`. `username` and `password` enable \
-            Basic proxy authentication and must be set together. When unset, the Master is contacted directly and the JVM \
-            `http(s).proxyHost` system properties are not used. A task run that is resumed re-attaches to its driver \
+            Basic proxy authentication and must be set together. When unset, the Master is contacted directly, \
+            unless Kestra 2.0 or later runs with `kestra.tasks.http.use-system-proxy` enabled, in which case the JVM \
+            `http(s).proxyHost` system properties apply. A task run that is resumed re-attaches to its driver \
             with the current `proxy`. The create call is never retried automatically, so a failed create never \
             submits a second driver.""",
         example = """
@@ -363,7 +363,6 @@ public abstract class AbstractSubmit extends Task implements RunnableTask<Script
         var rRestUrl = runContext.render(this.restUrl).as(String.class).orElseGet(() -> defaultRestUrl(rMaster));
         // validated before any state is written, as a record left PENDING blocks every retry
         var submission = this.clusterSubmission(runContext);
-        this.validateProxy(runContext);
         this.runContext = runContext;
 
         var store = new ResumeStateStore(runContext);
@@ -481,35 +480,6 @@ public abstract class AbstractSubmit extends Task implements RunnableTask<Script
                 )
             )
             .build();
-    }
-
-    private void validateProxy(RunContext runContext) throws IllegalVariableEvaluationException {
-        if (this.proxy == null) {
-            return;
-        }
-
-        var rAddress = runContext.render(this.proxy.getAddress()).as(String.class).filter(value -> !value.isBlank());
-        if (rAddress.isEmpty()) {
-            // the HTTP client ignores a proxy without address
-            return;
-        }
-
-        if (runContext.render(this.proxy.getType()).as(Proxy.Type.class).orElse(Proxy.Type.DIRECT) != Proxy.Type.HTTP) {
-            throw new IllegalArgumentException("`proxy.type` must be `HTTP` when `proxy.address` is set: other proxy types are not supported.");
-        }
-        var rPort = runContext.render(this.proxy.getPort()).as(Integer.class);
-        if (rPort.isEmpty()) {
-            throw new IllegalArgumentException("`proxy.port` is required when `proxy.address` is set.");
-        }
-        if (rPort.get() < 1 || rPort.get() > 65535) {
-            throw new IllegalArgumentException("`proxy.port` must be between 1 and 65535, got " + rPort.get() + ".");
-        }
-
-        var hasUsername = runContext.render(this.proxy.getUsername()).as(String.class).isPresent();
-        var hasPassword = runContext.render(this.proxy.getPassword()).as(String.class).isPresent();
-        if (hasUsername != hasPassword) {
-            throw new IllegalArgumentException("`proxy.username` and `proxy.password` must be set together.");
-        }
     }
 
     private String submit(ResumeStateStore store, StandaloneRestClient client, ClusterSubmission submission) throws Exception {

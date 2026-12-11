@@ -503,6 +503,7 @@ class JarSubmitResumeTest {
 
             assertThat(output.getVars().get("driverState"), is("FINISHED"));
             assertThat(master.createBodies, hasSize(1));
+            assertThat(master.createBodies.getFirst(), containsString("CreateSubmissionRequest"));
             assertThat(proxy.relayed, hasItem("POST /v1/submissions/create"));
             assertThat(proxy.relayed, hasItem("GET /v1/submissions/status/" + StubSparkMaster.SUBMISSION_ID));
             assertThat(store(runContext).get(), is(Optional.empty()));

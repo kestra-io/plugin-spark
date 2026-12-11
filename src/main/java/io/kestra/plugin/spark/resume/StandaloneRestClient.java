@@ -51,7 +51,7 @@ public class StandaloneRestClient implements AutoCloseable {
 
     private final URI submissionsUri;
     private final HttpClient httpClient;
-    // Basic credentials of the proxy, sent preemptively on the create call of an http:// target only
+    // sent on the create call only: its body is not repeatable, so Apache cannot answer a 407 challenge
     private final String proxyAuthorization;
 
     /**
@@ -82,21 +82,43 @@ public class StandaloneRestClient implements AutoCloseable {
         );
     }
 
-    // Preemptive because the create body is not repeatable, so Apache cannot answer a 407 challenge. Never for https:// as the header would travel inside the tunnel to the Master.
+    // Validates the proxy once, then returns the Basic header to send preemptively, or null when none applies
     static String proxyAuthorization(RunContext runContext, ProxyConfiguration proxy, URI target) throws IllegalVariableEvaluationException {
-        if (proxy == null || !"http".equalsIgnoreCase(target.getScheme())) {
+        if (proxy == null) {
             return null;
         }
 
-        var address = runContext.render(proxy.getAddress()).as(String.class).filter(value -> !value.isBlank());
-        var type = runContext.render(proxy.getType()).as(Proxy.Type.class).orElse(Proxy.Type.DIRECT);
-        var username = runContext.render(proxy.getUsername()).as(String.class);
-        var password = runContext.render(proxy.getPassword()).as(String.class);
-        if (address.isEmpty() || type != Proxy.Type.HTTP || username.isEmpty() || password.isEmpty()) {
+        var rAddress = runContext.render(proxy.getAddress()).as(String.class).filter(value -> !value.isBlank());
+        if (rAddress.isEmpty()) {
+            // the HTTP client ignores a proxy without address
             return null;
         }
 
-        return "Basic " + Base64.getEncoder().encodeToString((username.get() + ":" + password.get()).getBytes(StandardCharsets.UTF_8));
+        var rType = runContext.render(proxy.getType()).as(Proxy.Type.class).orElse(Proxy.Type.DIRECT);
+        if (rType != Proxy.Type.HTTP) {
+            throw new IllegalArgumentException("`proxy.type` must be `HTTP` when `proxy.address` is set: other proxy types are not supported.");
+        }
+
+        var rPort = runContext.render(proxy.getPort()).as(Integer.class);
+        if (rPort.isEmpty()) {
+            throw new IllegalArgumentException("`proxy.port` is required when `proxy.address` is set.");
+        }
+        if (rPort.get() < 1 || rPort.get() > 65535) {
+            throw new IllegalArgumentException("`proxy.port` must be between 1 and 65535, got %d.".formatted(rPort.get()));
+        }
+
+        var rUsername = runContext.render(proxy.getUsername()).as(String.class);
+        var rPassword = runContext.render(proxy.getPassword()).as(String.class);
+        if (rUsername.isPresent() != rPassword.isPresent()) {
+            throw new IllegalArgumentException("`proxy.username` and `proxy.password` must be set together.");
+        }
+
+        // not over https://, where the header would travel inside the tunnel to the Master
+        if (rUsername.isEmpty() || !"http".equalsIgnoreCase(target.getScheme())) {
+            return null;
+        }
+
+        return "Basic " + Base64.getEncoder().encodeToString((rUsername.get() + ":" + rPassword.get()).getBytes(StandardCharsets.UTF_8));
     }
 
     /**
@@ -133,7 +155,7 @@ public class StandaloneRestClient implements AutoCloseable {
         var submissionId = text(response, "submissionId");
         if (!response.path("success").asBoolean(false) || submissionId == null) {
             throw new SubmissionRejectedException(
-                "The Spark Master rejected the submission: " + Optional.ofNullable(text(response, "message")).map(StandaloneRestClient::truncate).orElse("no message")
+                "The Spark Master rejected the submission: %s".formatted(Optional.ofNullable(text(response, "message")).map(StandaloneRestClient::truncate).orElse("no message"))
             );
         }
 
@@ -183,7 +205,7 @@ public class StandaloneRestClient implements AutoCloseable {
         if (status == 407) {
             // never include the proxy configuration here, it holds the credentials
             throw new NotDeliveredException(
-                "Proxy authentication failed for the Spark Master REST API at " + request.getUri() + " (HTTP 407). Check the `proxy` username and password."
+                "Proxy authentication failed for the Spark Master REST API at %s (HTTP 407). Check the `proxy` username and password.".formatted(request.getUri())
             );
         }
 
@@ -219,7 +241,7 @@ public class StandaloneRestClient implements AutoCloseable {
     private record Captured(int status, byte[] body) {
     }
 
-    // The entity is closed once the consumer returns, so the bounded body is read inside it. An oversized one aborts the connection instead of draining it.
+    // The body is read inside the consumer as the entity closes after it, and an oversized one aborts the connection
     private Captured execute(HttpRequest request) throws IOException, InterruptedException {
         var holder = new Captured[1];
         var responseReceived = new boolean[1];
@@ -257,7 +279,7 @@ public class StandaloneRestClient implements AutoCloseable {
                 throw e;
             }
             throw new NotDeliveredException(
-                "The request to the Spark Master REST API at " + request.getUri() + " was refused before being sent: " + message(e) + ". Check `restUrl`.", e
+                "The request to the Spark Master REST API at %s was refused before being sent: %s. Check `restUrl`.".formatted(request.getUri(), message(e)), e
             );
         } catch (RuntimeException e) {
             // the Kestra client wraps most IOExceptions (timeouts, unknown host...) in a RuntimeException
@@ -289,7 +311,7 @@ public class StandaloneRestClient implements AutoCloseable {
                 || cause instanceof NoRouteToHostException || cause instanceof SSLHandshakeException;
         }
 
-        var message = "Unable to reach the Spark Master REST API at " + uri + ": " + message(root) + ". Check `restUrl` and `proxy`.";
+        var message = "Unable to reach the Spark Master REST API at %s: %s. Check `restUrl` and `proxy`.".formatted(uri, message(root));
         return notDelivered ? new NotDeliveredException(message, throwable) : new IOException(message, throwable);
     }
 
@@ -299,7 +321,7 @@ public class StandaloneRestClient implements AutoCloseable {
     }
 
     private static String unexpected(HttpRequest request, int status, String detail) {
-        return "Unexpected response from the Spark Master REST API at " + request.getUri() + " (HTTP " + status + "): " + truncate(detail);
+        return "Unexpected response from the Spark Master REST API at %s (HTTP %d): %s".formatted(request.getUri(), status, truncate(detail));
     }
 
     static String truncate(String value) {

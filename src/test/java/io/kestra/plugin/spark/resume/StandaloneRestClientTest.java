@@ -173,6 +173,7 @@ class StandaloneRestClientTest {
             }
 
             assertThat(master.createBodies, hasSize(1));
+            assertThat(master.createBodies.getFirst(), containsString("CreateSubmissionRequest"));
             assertThat(master.statusRequests, hasSize(1));
             assertThat(master.killRequests, hasSize(1));
             assertThat(
@@ -266,16 +267,21 @@ class StandaloneRestClientTest {
             }
 
             assertThat(master.createBodies, hasSize(1));
+            assertThat(master.createBodies.getFirst(), containsString("CreateSubmissionRequest"));
         }
     }
 
     @Test
     void redirectIsNotFollowed() throws Exception {
-        try (var master = new StubSparkMaster(); var client = client(master.url() + "/redirect", null, null)) {
-            var exception = assertThrows(StandaloneRestClient.UnexpectedResponseException.class, () -> client.create(SUBMISSION));
+        try (var master = new StubSparkMaster().states("RUNNING"); var client = client(master.url() + "/redirect", null, null)) {
+            // status and kill are repeatable, so Apache would follow their redirect if it was enabled
+            var status = assertThrows(StandaloneRestClient.UnexpectedResponseException.class, () -> client.status(StubSparkMaster.SUBMISSION_ID));
+            var kill = assertThrows(StandaloneRestClient.UnexpectedResponseException.class, () -> client.kill(StubSparkMaster.SUBMISSION_ID));
 
-            assertThat(exception.getMessage(), containsString("HTTP 307"));
-            assertThat(master.createBodies, empty());
+            assertThat(status.getMessage(), containsString("HTTP 307"));
+            assertThat(kill.getMessage(), containsString("HTTP 307"));
+            assertThat(master.statusRequests, empty());
+            assertThat(master.killRequests, empty());
         }
     }
 
@@ -287,6 +293,7 @@ class StandaloneRestClientTest {
             }
 
             assertThat(master.createBodies, hasSize(1));
+            assertThat(master.createBodies.getFirst(), containsString("CreateSubmissionRequest"));
             assertThat(proxy.relayed, contains("POST /v1/submissions/create"));
             // the header was sent with the first request, so the proxy never had to challenge
             assertThat(proxy.refused, empty());
@@ -298,7 +305,7 @@ class StandaloneRestClientTest {
         try (var master = new StubSparkMaster(); var proxy = new StubBasicAuthProxy("kestra", "s3cr3t-pass")) {
             // the stub master does not speak TLS, so the handshake fails once the tunnel is open
             var httpsUrl = master.url().replace("http://", "https://");
-            try (var client = client(httpsUrl, proxy(proxy, "kestra", "s3cr3t-pass"), null)) {
+            try (var client = client(httpsUrl, proxy(proxy, "kestra", "s3cr3t-pass"), Duration.ofSeconds(1))) {
                 assertThrows(IOException.class, () -> client.create(SUBMISSION));
             }
 

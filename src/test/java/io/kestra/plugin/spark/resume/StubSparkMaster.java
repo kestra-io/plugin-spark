@@ -49,7 +49,8 @@ public class StubSparkMaster implements AutoCloseable {
         this.server.createContext("/v1/submissions/kill/", this::kill);
         this.server.createContext("/redirect/", exchange ->
         {
-            exchange.getResponseHeaders().add("Location", url() + "/v1/submissions/create");
+            // same operation on the real endpoint, so a followed redirect would succeed
+            exchange.getResponseHeaders().add("Location", url() + exchange.getRequestURI().getPath().substring("/redirect".length()));
             exchange.sendResponseHeaders(307, -1);
             exchange.close();
         });
