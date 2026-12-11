@@ -1,7 +1,6 @@
 package io.kestra.plugin.spark.resume;
 
 import java.io.IOException;
-import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
@@ -11,6 +10,7 @@ import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpExchange;
@@ -36,6 +36,8 @@ public class StubSparkMaster implements AutoCloseable {
     public volatile boolean rejectCreate = false;
     public volatile boolean errorOnCreate = false;
     public volatile boolean gatewayTimeoutOnCreate = false;
+    // number of create requests still answered with a 503
+    public final AtomicInteger serviceUnavailableOnCreate = new AtomicInteger();
     public volatile long createDelayMillis = 0;
     public volatile boolean driverFound = true;
     public volatile String driverMessage = null;
@@ -45,9 +47,18 @@ public class StubSparkMaster implements AutoCloseable {
         this.server.createContext("/v1/submissions/create", this::create);
         this.server.createContext("/v1/submissions/status/", this::status);
         this.server.createContext("/v1/submissions/kill/", this::kill);
+        this.server.createContext("/redirect/", exchange ->
+        {
+            // same operation on the real endpoint, so a followed redirect would succeed
+            exchange.getResponseHeaders().add("Location", url() + exchange.getRequestURI().getPath().substring("/redirect".length()));
+            exchange.sendResponseHeaders(307, -1);
+            exchange.close();
+        });
         // other services a wrong restUrl may point to
         this.server.createContext("/long-html/", exchange -> respond(exchange, 404, LONG_HTML));
         this.server.createContext("/huge/", exchange -> respond(exchange, 200, "{\"action\":\"" + "x".repeat(StandaloneRestClient.MAX_BODY_BYTES) + "\"}"));
+        // never ends: the server stops writing once the client drops the connection
+        this.server.createContext("/endless/", this::endless);
         // a slow create request must not block the other endpoints
         this.server.setExecutor(executor);
         this.server.start();
@@ -73,6 +84,11 @@ public class StubSparkMaster implements AutoCloseable {
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             }
+        }
+
+        if (serviceUnavailableOnCreate.getAndUpdate(remaining -> Math.max(0, remaining - 1)) > 0) {
+            respond(exchange, 503, "Service Unavailable");
+            return;
         }
 
         if (gatewayTimeoutOnCreate) {
@@ -151,6 +167,19 @@ public class StubSparkMaster implements AutoCloseable {
         );
     }
 
+    private void endless(HttpExchange exchange) throws IOException {
+        exchange.sendResponseHeaders(200, 0);
+        try (var os = exchange.getResponseBody()) {
+            var chunk = new byte[8192];
+            while (true) {
+                os.write(chunk);
+                os.flush();
+            }
+        } catch (IOException e) {
+            // the client aborted the connection
+        }
+    }
+
     private static String lastPathSegment(HttpExchange exchange) {
         var path = exchange.getRequestURI().getPath();
         return path.substring(path.lastIndexOf('/') + 1);
@@ -160,7 +189,7 @@ public class StubSparkMaster implements AutoCloseable {
         var bytes = (body instanceof String string ? string : MAPPER.writeValueAsString(body)).getBytes(StandardCharsets.UTF_8);
         exchange.getResponseHeaders().add("Content-Type", "application/json;charset=utf-8");
         exchange.sendResponseHeaders(code, bytes.length);
-        try (OutputStream os = exchange.getResponseBody()) {
+        try (var os = exchange.getResponseBody()) {
             os.write(bytes);
         } catch (IOException e) {
             // the client gave up reading, e.g. on an oversized body

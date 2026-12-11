@@ -60,7 +60,7 @@ class JarSubmitResumeClusterTest {
         worker.interrupt();
         worker.join(30_000);
 
-        try (StandaloneRestClient client = new StandaloneRestClient(REST_URL)) {
+        try (StandaloneRestClient client = new StandaloneRestClient(runContext, null, REST_URL)) {
             assertThat(client.status(submissionId).state().isTerminal(), is(false));
         }
 
@@ -95,7 +95,7 @@ class JarSubmitResumeClusterTest {
         worker.interrupt();
         worker.join(30_000);
 
-        try (StandaloneRestClient client = new StandaloneRestClient(REST_URL)) {
+        try (StandaloneRestClient client = new StandaloneRestClient(runContext, null, REST_URL)) {
             await().atMost(TIMEOUT).until(() -> client.status(submissionId).state() == DriverState.KILLED);
         }
         assertThat(new ResumeStateStore(runContext).get(), is(Optional.empty()));

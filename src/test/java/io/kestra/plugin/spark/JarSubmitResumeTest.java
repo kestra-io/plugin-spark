@@ -1,12 +1,15 @@
 package io.kestra.plugin.spark;
 
 import java.io.IOException;
+import java.lang.reflect.InvocationTargetException;
+import java.net.Proxy;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.Test;
@@ -14,6 +17,7 @@ import org.junit.jupiter.api.Timeout;
 
 import com.google.common.collect.ImmutableMap;
 
+import io.kestra.core.http.client.configurations.ProxyConfiguration;
 import io.kestra.core.junit.annotations.KestraTest;
 import io.kestra.core.models.executions.LogEntry;
 import io.kestra.core.models.property.Property;
@@ -22,14 +26,20 @@ import io.kestra.core.queues.QueueInterface;
 import io.kestra.core.runners.RunContext;
 import io.kestra.core.runners.RunContextFactory;
 import io.kestra.core.serializers.JacksonMapper;
+import io.kestra.core.services.KVStoreService;
+import io.kestra.core.storages.kv.KVStore;
 import io.kestra.core.utils.TestsUtils;
 import io.kestra.plugin.spark.resume.ResumeRecord;
 import io.kestra.plugin.spark.resume.ResumeStateStore;
 import io.kestra.plugin.spark.resume.StandaloneRestClient;
+import io.kestra.plugin.spark.resume.StubBasicAuthProxy;
 import io.kestra.plugin.spark.resume.StubSparkMaster;
 
+import io.micronaut.context.annotation.Replaces;
+import io.micronaut.context.annotation.Requires;
 import jakarta.inject.Inject;
 import jakarta.inject.Named;
+import jakarta.inject.Singleton;
 
 import static org.awaitility.Awaitility.await;
 import static org.hamcrest.MatcherAssert.assertThat;
@@ -38,6 +48,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 
 // Covers the resume decision table of AbstractSubmit against an in-process Spark Master REST API
 @KestraTest
+@io.micronaut.context.annotation.Property(name = "spark-test.interrupt-sensitive-kv", value = "true")
 @Timeout(value = 2, unit = TimeUnit.MINUTES)
 class JarSubmitResumeTest {
     private static final String APP_JAR = "file:///opt/spark/examples/jars/spark-examples.jar";
@@ -46,6 +57,39 @@ class JarSubmitResumeTest {
 
     @Inject
     private RunContextFactory runContextFactory;
+
+    // Like storage-s3, whose writes fail when the calling thread is interrupted: a kill during the submission must not lose the driver id
+    private static volatile Runnable onSubmittedWrite;
+
+    @Singleton
+    @Requires(property = "spark-test.interrupt-sensitive-kv", value = "true")
+    @Replaces(KVStoreService.class)
+    static class InterruptSensitiveKVStoreService extends KVStoreService {
+        @Override
+        public KVStore get(String tenant, String namespace, String fromNamespace) {
+            var delegate = super.get(tenant, namespace, fromNamespace);
+            // the PENDING record is written first, then the SUBMITTED one
+            var puts = new AtomicInteger();
+            return (KVStore) java.lang.reflect.Proxy.newProxyInstance(
+                KVStore.class.getClassLoader(), new Class<?>[] { KVStore.class }, (proxy, method, args) ->
+                {
+                    if (method.getName().equals("put") && puts.incrementAndGet() == 2 && onSubmittedWrite != null) {
+                        // a kill landing while the SUBMITTED record is written, on a storage that then fails the write
+                        onSubmittedWrite.run();
+                        throw new IOException("Storage write interrupted");
+                    }
+                    if ((method.getName().equals("put") || method.getName().equals("delete")) && Thread.currentThread().isInterrupted()) {
+                        throw new IOException("Storage write interrupted");
+                    }
+                    try {
+                        return method.invoke(delegate, args);
+                    } catch (InvocationTargetException e) {
+                        throw e.getCause();
+                    }
+                }
+            );
+        }
+    }
 
     @Inject
     @Named(QueueFactoryInterface.WORKERTASKLOG_NAMED)
@@ -155,9 +199,9 @@ class JarSubmitResumeTest {
     }
 
     @Test
-    void killDuringTheSubmissionForgetsTheRecord() throws Exception {
+    void killDuringTheSubmissionKillsTheDriverAndForgetsTheRecord() throws Exception {
         try (var master = new StubSparkMaster().states("RUNNING")) {
-            master.createDelayMillis = 10_000;
+            master.createDelayMillis = 3_000;
             var task = task(master).build();
             var runContext = runContext(task);
             var error = new AtomicReference<Throwable>();
@@ -169,15 +213,41 @@ class JarSubmitResumeTest {
             worker.join(WAIT.toMillis());
 
             assertThat(error.get(), instanceOf(InterruptedException.class));
+            // the Master answered with the id, so the driver is killed
+            assertThat(master.killRequests, contains(StubSparkMaster.SUBMISSION_ID));
             // a killed task run is not resubmitted, so the record must not block a later restart
             assertThat(store(runContext).get(), is(Optional.empty()));
         }
     }
 
     @Test
-    void shutdownDuringTheSubmissionKeepsThePendingRecord() throws Exception {
+    void killDuringTheSubmittedWriteKillsTheDriverAndForgetsTheRecord() throws Exception {
         try (var master = new StubSparkMaster().states("RUNNING")) {
-            master.createDelayMillis = 10_000;
+            var task = task(master).build();
+            var runContext = runContext(task);
+            // the worker calls kill() then interrupts the task thread
+            onSubmittedWrite = () ->
+            {
+                task.kill();
+                Thread.currentThread().interrupt();
+            };
+
+            try {
+                assertThrows(IOException.class, () -> task.run(runContext));
+            } finally {
+                onSubmittedWrite = null;
+            }
+
+            assertThat(master.killRequests, contains(StubSparkMaster.SUBMISSION_ID));
+            // no PENDING record is left behind
+            assertThat(store(runContext).get(), is(Optional.empty()));
+        }
+    }
+
+    @Test
+    void shutdownDuringTheSubmissionKeepsTheSubmittedRecord() throws Exception {
+        try (var master = new StubSparkMaster().states("RUNNING")) {
+            master.createDelayMillis = 3_000;
             var task = task(master).build();
             var runContext = runContext(task);
 
@@ -186,8 +256,12 @@ class JarSubmitResumeTest {
             worker.interrupt();
             worker.join(WAIT.toMillis());
 
-            // the request may have created a driver, so the resubmitted attempt must not submit blindly
-            assertThat(store(runContext).get().map(ResumeRecord::status), is(Optional.of(ResumeRecord.Status.PENDING)));
+            // the Master answered, so the resubmitted attempt can re-attach to the driver
+            assertThat(master.killRequests, empty());
+            assertThat(
+                store(runContext).get().map(record -> record.status() + ":" + record.submissionId()),
+                is(Optional.of(ResumeRecord.Status.SUBMITTED + ":" + StubSparkMaster.SUBMISSION_ID))
+            );
         }
     }
 
@@ -308,7 +382,7 @@ class JarSubmitResumeTest {
             .build();
         var runContext = runContext(task);
 
-        assertThrows(java.net.ConnectException.class, () -> task.run(runContext));
+        assertThrows(StandaloneRestClient.NotDeliveredException.class, () -> task.run(runContext));
 
         assertThat(store(runContext).get(), is(Optional.empty()));
     }
@@ -417,6 +491,64 @@ class JarSubmitResumeTest {
             assertRejected(task, "JarSubmit");
             assertThat(master.createBodies, empty());
         }
+    }
+
+    @Test
+    void submitsThroughAnAuthenticatingProxy() throws Exception {
+        try (var master = new StubSparkMaster().states("RUNNING", "FINISHED"); var proxy = new StubBasicAuthProxy("kestra", "s3cr3t-pass")) {
+            var task = task(master).proxy(proxy(proxy.port(), Proxy.Type.HTTP, "kestra", "s3cr3t-pass")).build();
+            var runContext = runContext(task);
+
+            var output = task.run(runContext);
+
+            assertThat(output.getVars().get("driverState"), is("FINISHED"));
+            assertThat(master.createBodies, hasSize(1));
+            assertThat(master.createBodies.getFirst(), containsString("CreateSubmissionRequest"));
+            assertThat(proxy.relayed, hasItem("POST /v1/submissions/create"));
+            assertThat(proxy.relayed, hasItem("GET /v1/submissions/status/" + StubSparkMaster.SUBMISSION_ID));
+            assertThat(store(runContext).get(), is(Optional.empty()));
+        }
+    }
+
+    @Test
+    void forgetsASubmissionRefusedByTheProxy() throws Exception {
+        try (var master = new StubSparkMaster(); var proxy = new StubBasicAuthProxy("kestra", "s3cr3t-pass")) {
+            var task = task(master).proxy(proxy(proxy.port(), Proxy.Type.HTTP, "kestra", "wrong-password")).build();
+            var runContext = runContext(task);
+            var logs = logs();
+
+            var exception = assertThrows(StandaloneRestClient.NotDeliveredException.class, () -> task.run(runContext));
+
+            assertThat(exception.getMessage(), containsString("HTTP 407"));
+            assertThat(master.createBodies, empty());
+            // nothing reached the Master, so a retry can submit again
+            assertThat(store(runContext).get(), is(Optional.empty()));
+            assertThat(containsMessage(logs, runContext, "wrong-password"), is(false));
+        }
+    }
+
+    @Test
+    void rejectsInvalidProxyConfigurationsBeforeWritingState() throws Exception {
+        try (var master = new StubSparkMaster()) {
+            assertRejected(task(master).proxy(proxy(3128, Proxy.Type.DIRECT, null, null)).build(), "proxy.type");
+            assertRejected(task(master).proxy(proxy(3128, Proxy.Type.SOCKS, null, null)).build(), "proxy.type");
+            assertRejected(task(master).proxy(proxy(null, Proxy.Type.HTTP, null, null)).build(), "proxy.port");
+            assertRejected(task(master).proxy(proxy(0, Proxy.Type.HTTP, null, null)).build(), "proxy.port");
+            assertRejected(task(master).proxy(proxy(70000, Proxy.Type.HTTP, null, null)).build(), "proxy.port");
+            assertRejected(task(master).proxy(proxy(3128, Proxy.Type.HTTP, "kestra", null)).build(), "proxy.username");
+            assertRejected(task(master).proxy(proxy(3128, Proxy.Type.HTTP, null, "s3cr3t-pass")).build(), "proxy.username");
+            assertThat(master.createBodies, empty());
+        }
+    }
+
+    private static ProxyConfiguration proxy(Integer port, Proxy.Type type, String username, String password) {
+        return ProxyConfiguration.builder()
+            .type(Property.ofValue(type))
+            .address(Property.ofValue("localhost"))
+            .port(port == null ? null : Property.ofValue(port))
+            .username(username == null ? null : Property.ofValue(username))
+            .password(password == null ? null : Property.ofValue(password))
+            .build();
     }
 
     private void assertRejected(AbstractSubmit task, String expectedMessage) throws Exception {

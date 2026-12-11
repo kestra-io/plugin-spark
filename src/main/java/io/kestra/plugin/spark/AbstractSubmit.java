@@ -3,10 +3,8 @@ package io.kestra.plugin.spark;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
-import java.net.ConnectException;
 import java.net.URI;
 import java.net.URISyntaxException;
-import java.net.http.HttpConnectTimeoutException;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
@@ -28,6 +26,7 @@ import org.slf4j.Logger;
 import com.fasterxml.jackson.annotation.JsonIgnore;
 
 import io.kestra.core.exceptions.IllegalVariableEvaluationException;
+import io.kestra.core.http.client.configurations.ProxyConfiguration;
 import io.kestra.core.models.annotations.PluginProperty;
 import io.kestra.core.models.property.Property;
 import io.kestra.core.models.tasks.RunnableTask;
@@ -191,6 +190,28 @@ public abstract class AbstractSubmit extends AbstractExecScript implements Runna
     private Property<String> restUrl;
 
     @Schema(
+        title = "HTTP proxy for the Spark Master REST API",
+        description = """
+            Used when `resume` is true: the calls to `restUrl` go through this proxy. Only `HTTP` proxies are \
+            supported, so `type: HTTP` and `port` must be set along with `address`. `username` and `password` enable \
+            Basic proxy authentication and must be set together. When unset, the Master is contacted directly, \
+            unless Kestra 2.0 or later runs with `kestra.tasks.http.use-system-proxy` enabled, in which case the JVM \
+            `http(s).proxyHost` system properties apply. A task run that is resumed re-attaches to its driver \
+            with the current `proxy`. The create call is never retried automatically, so a failed create never \
+            submits a second driver.""",
+        example = """
+            proxy:
+              type: HTTP
+              address: proxy.example.com
+              port: 3128
+              username: "{{ secret('PROXY_USERNAME') }}"
+              password: "{{ secret('PROXY_PASSWORD') }}"
+            """
+    )
+    @PluginProperty(group = "connection")
+    private ProxyConfiguration proxy;
+
+    @Schema(
         title = "Interval between two driver status checks",
         description = "Used when `resume` is true. Minimum 1 second, defaults to 5 seconds."
     )
@@ -222,6 +243,13 @@ public abstract class AbstractSubmit extends AbstractExecScript implements Runna
     @ToString.Exclude
     @EqualsAndHashCode.Exclude
     private transient volatile Logger runLogger;
+
+    // kill() runs on another thread without a RunContext, and must reach the Master through the same proxy
+    @JsonIgnore
+    @Getter(AccessLevel.NONE)
+    @ToString.Exclude
+    @EqualsAndHashCode.Exclude
+    private transient volatile RunContext runContext;
 
     abstract protected void configure(RunContext runContext, SparkLauncher spark) throws Exception;
 
@@ -331,8 +359,9 @@ public abstract class AbstractSubmit extends AbstractExecScript implements Runna
         }
 
         var rRestUrl = runContext.render(this.restUrl).as(String.class).orElseGet(() -> defaultRestUrl(rMaster));
-        // validated before any state is written
+        // validated before any state is written, as a record left PENDING blocks every retry
         var submission = this.clusterSubmission(runContext);
+        this.runContext = runContext;
 
         var store = new ResumeStateStore(runContext);
         var previous = store.get();
@@ -341,6 +370,7 @@ public abstract class AbstractSubmit extends AbstractExecScript implements Runna
 
         String submissionId;
         String driverRestUrl;
+        var interrupted = false;
         if (previous.isPresent()) {
             var record = previous.get();
             if (record.status() == ResumeRecord.Status.PENDING) {
@@ -365,24 +395,60 @@ public abstract class AbstractSubmit extends AbstractExecScript implements Runna
                 );
             }
 
-            store.put(ResumeRecord.pending(driverRestUrl));
-            submissionId = this.submit(store, driverRestUrl, submission);
-            store.put(ResumeRecord.submitted(submissionId, driverRestUrl));
-            logger.info("Submitted Spark driver '{}' to {}", submissionId, driverRestUrl);
+            // the client is built first: its configuration errors must not leave a PENDING record
+            try (var client = new StandaloneRestClient(runContext, this.proxy, driverRestUrl)) {
+                store.put(ResumeRecord.pending(driverRestUrl));
+                submissionId = this.submit(store, client, submission);
+                // a kill during the request leaves the flag set, and storages such as S3 fail the write when it is
+                interrupted = Thread.interrupted();
+            }
         }
 
-        this.currentRestUrl = driverRestUrl;
-        this.currentSubmissionId.set(submissionId);
-        if (this.killed.get()) {
-            // kill() ran before the submission id was known
-            this.killDriver(driverRestUrl, submissionId);
+        try {
+            // published before the SUBMITTED write, so a kill landing during the write can reach the driver
+            this.currentRestUrl = driverRestUrl;
+            this.currentSubmissionId.set(submissionId);
+            if (this.killed.get()) {
+                // kill() ran before the submission id was known
+                this.killDriver(driverRestUrl, submissionId);
+            }
+
+            if (!resumed) {
+                if (this.killed.get()) {
+                    // the driver is killed, so there is nothing left to re-attach to
+                    interrupted |= Thread.interrupted();
+                    store.delete();
+                } else {
+                    try {
+                        store.put(ResumeRecord.submitted(submissionId, driverRestUrl));
+                    } catch (IOException e) {
+                        if (this.killed.get()) {
+                            // killed during the write: kill() reached the driver, the record must not block a restart
+                            interrupted |= Thread.interrupted();
+                            try {
+                                store.delete();
+                            } catch (IOException suppressed) {
+                                e.addSuppressed(suppressed);
+                            }
+                        }
+                        throw e;
+                    }
+                }
+                logger.info("Submitted Spark driver '{}' to {}", submissionId, driverRestUrl);
+            }
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
         }
 
         DriverStatus status;
-        try (var client = new StandaloneRestClient(driverRestUrl)) {
+        try (var client = new StandaloneRestClient(this.runContext, this.proxy, driverRestUrl)) {
             status = this.waitForDriver(logger, client, submissionId, rPollInterval, store, namespace);
         } catch (InterruptedException e) {
             if (this.killed.get()) {
+                // the rethrown exception carries the interrupt, and storages such as S3 fail the delete while the flag is set
+                Thread.interrupted();
                 store.delete();
             } else {
                 logger.warn(
@@ -414,12 +480,12 @@ public abstract class AbstractSubmit extends AbstractExecScript implements Runna
             .build();
     }
 
-    private String submit(ResumeStateStore store, String driverRestUrl, ClusterSubmission submission) throws Exception {
-        try (var client = new StandaloneRestClient(driverRestUrl)) {
+    private String submit(ResumeStateStore store, StandaloneRestClient client, ClusterSubmission submission) throws Exception {
+        try {
             return client.create(submission);
         } catch (
-            StandaloneRestClient.SubmissionRejectedException | StandaloneRestClient.UnexpectedResponseException | ConnectException
-            | HttpConnectTimeoutException e
+            StandaloneRestClient.SubmissionRejectedException | StandaloneRestClient.UnexpectedResponseException
+            | StandaloneRestClient.NotDeliveredException e
         ) {
             // the request never reached a Master, or was answered without creating a driver
             store.delete();
@@ -427,6 +493,7 @@ public abstract class AbstractSubmit extends AbstractExecScript implements Runna
         } catch (InterruptedException e) {
             // a kill ends the task run, while a worker shutdown keeps the record for the resubmitted attempt
             if (this.killed.get()) {
+                Thread.interrupted();
                 store.delete();
             }
             throw e;
@@ -505,7 +572,9 @@ public abstract class AbstractSubmit extends AbstractExecScript implements Runna
 
     private void killDriver(String driverRestUrl, String submissionId) {
         var logger = this.runLogger;
-        try (var client = new StandaloneRestClient(driverRestUrl)) {
+        // the task thread may already be interrupted by the worker, which would cancel the request
+        var wasInterrupted = Thread.interrupted();
+        try (var client = new StandaloneRestClient(this.runContext, this.proxy, driverRestUrl)) {
             if (client.kill(submissionId)) {
                 logger.info("Spark driver '{}' killed", submissionId);
             } else {
@@ -516,6 +585,10 @@ public abstract class AbstractSubmit extends AbstractExecScript implements Runna
             logger.warn("Interrupted while killing Spark driver '{}'", submissionId);
         } catch (Exception e) {
             logger.warn("Unable to kill Spark driver '{}': {}", submissionId, e.getMessage());
+        } finally {
+            if (wasInterrupted) {
+                Thread.currentThread().interrupt();
+            }
         }
     }
 
