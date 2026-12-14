@@ -6,10 +6,12 @@ services:
     environment:
       # REST submission API, used by the tasks when `resume` is enabled
       - SPARK_MASTER_OPTS=-Dspark.master.rest.enabled=true
+    # no fixed host ports: Docker picks free ones, a fixed port can collide with the runner's ephemeral ports.
+    # .github/setup-unit.sh publishes the picked ports as SPARK_MASTER_PORT and SPARK_REST_PORT
     ports:
-      - "38080:8080"
-      - "37077:7077"
-      - "36066:6066"
+      - "8080"
+      - "7077"
+      - "6066"
 
 
   spark-worker:
@@ -23,4 +25,4 @@ services:
       - SPARK_WORKER_CORES=2
       - SPARK_WORKER_MEMORY=2G
     ports:
-      - "8081:8081"
+      - "8081"

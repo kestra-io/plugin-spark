@@ -30,7 +30,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 // Runs resumable submissions against the Spark standalone cluster of docker-compose-ci.yml
 @KestraTest
 class JarSubmitResumeClusterTest {
-    private static final String REST_URL = "http://localhost:36066";
+    private static final String REST_URL = SparkClusterPorts.restUrl();
     // shipped in the apache/spark image, so visible to every node of the cluster
     private static final String EXAMPLES_JAR = "file:///opt/spark/examples/jars/spark-examples.jar";
     private static final Duration TIMEOUT = Duration.ofMinutes(3);
@@ -109,7 +109,7 @@ class JarSubmitResumeClusterTest {
         return JarSubmit.builder()
             .id("unit-test")
             .type(JarSubmit.class.getName())
-            .master(Property.ofValue("spark://localhost:37077"))
+            .master(Property.ofValue(SparkClusterPorts.masterUrl()))
             .deployMode(Property.ofValue(AbstractSubmit.DeployMode.CLUSTER))
             .resume(Property.ofValue(true))
             .restUrl(Property.ofValue(REST_URL))

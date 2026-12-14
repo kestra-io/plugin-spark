@@ -59,7 +59,7 @@ class JarSubmitTest {
         JarSubmit task = JarSubmit.builder()
             .id("unit-test")
             .type(JarSubmit.class.getName())
-            .master(Property.ofValue("spark://localhost:37077"))
+            .master(Property.ofValue(SparkClusterPorts.masterUrl()))
             .runner(RunnerType.DOCKER)
             .docker(
                 DockerOptions.builder()
