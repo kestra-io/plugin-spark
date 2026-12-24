@@ -79,7 +79,7 @@ class AbstractSubmitTest {
 
     @Test
     void beforeCommandsRunAndSparkSubmitKeepsEveryArgument() throws Exception {
-        var task = fakeSubmit(List.of("chmod +x fake-submit.sh"));
+        var task = fakeSubmit(List.of("chmod +x fake-submit.sh")).build();
         var runContext = TestsUtils.mockRunContext(runContextFactory, task, Map.of());
 
         var output = task.run(runContext);
@@ -92,9 +92,25 @@ class AbstractSubmitTest {
     }
 
     @Test
+    void envReachesSparkSubmit() throws Exception {
+        var task = fakeSubmit(List.of("chmod +x fake-submit.sh"))
+            .inputFiles(Map.of("fake-submit.sh", "printf '%s\\n' \"$MY_VAR\" > args.txt"))
+            .env(Property.ofExpression("""
+                {"MY_VAR": "{{ inputs.text }}"}"""))
+            .build();
+        var runContext = TestsUtils.mockRunContext(runContextFactory, task, Map.of("text", "from input"));
+
+        var output = task.run(runContext);
+
+        try (var args = runContext.storage().getFile(output.getOutputFiles().get("args.txt"))) {
+            assertThat(new String(args.readAllBytes(), StandardCharsets.UTF_8).strip(), is("from input"));
+        }
+    }
+
+    @Test
     void failingBeforeCommandStopsTheRunBeforeSparkSubmit() throws Exception {
         // without set -e the next line makes the script executable and the run succeeds
-        var task = fakeSubmit(List.of("false", "chmod +x fake-submit.sh"));
+        var task = fakeSubmit(List.of("false", "chmod +x fake-submit.sh")).build();
         var runContext = TestsUtils.mockRunContext(runContextFactory, task, Map.of());
 
         var error = assertThrows(RunnableTaskException.class, () -> task.run(runContext));
@@ -128,7 +144,7 @@ class AbstractSubmitTest {
         }
     }
 
-    private JarSubmit fakeSubmit(List<String> beforeCommands) throws Exception {
+    private JarSubmit.JarSubmitBuilder<?, ?> fakeSubmit(List<String> beforeCommands) throws Exception {
         var jar = storageInterface.put(TenantService.MAIN_TENANT, null, URI.create("/file/storage/%s/app.jar".formatted(IdUtils.create())), new ByteArrayInputStream(new byte[0]));
         return JarSubmit.builder()
             .id(IdUtils.create())
@@ -141,7 +157,6 @@ class AbstractSubmitTest {
             .inputFiles(Map.of("fake-submit.sh", "printf '%s\\n' \"$@\" > args.txt"))
             .beforeCommands(Property.ofValue(beforeCommands))
             .sparkSubmitPath(Property.ofValue("./fake-submit.sh"))
-            .outputFiles(Property.ofValue(List.of("args.txt")))
-            .build();
+            .outputFiles(Property.ofValue(List.of("args.txt")));
     }
 }

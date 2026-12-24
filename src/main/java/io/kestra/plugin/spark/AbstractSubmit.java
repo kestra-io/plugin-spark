@@ -9,7 +9,6 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -276,8 +275,7 @@ public abstract class AbstractSubmit extends AbstractExecScript implements Runna
             return this.runResumable(runContext);
         }
 
-        var rEnv = this.envs(runContext);
-        var spark = new KestraSparkLauncher(rEnv)
+        var spark = new KestraSparkLauncher(this.envs(runContext))
             .setMaster(runContext.render(master).as(String.class).orElseThrow())
             .setVerbose(runContext.render(verbose).as(Boolean.class).orElse(false));
 
@@ -312,8 +310,7 @@ public abstract class AbstractSubmit extends AbstractExecScript implements Runna
         commandsArgs.add(runContext.render(this.sparkSubmitPath).as(String.class).orElse("spark-submit"));
         commandsArgs.addAll(((KestraSparkLauncher) spark).getCommands());
 
-        // the same env as the launcher and the resume submission
-        var commandsWrapper = this.commands(runContext).withEnv(rEnv);
+        var commandsWrapper = this.commands(runContext);
 
         if (this.getBeforeCommands() == null) {
             return commandsWrapper.withCommands(Property.ofValue(commandsArgs)).run();
@@ -657,15 +654,7 @@ public abstract class AbstractSubmit extends AbstractExecScript implements Runna
     }
 
     private Map<String, String> envs(RunContext runContext) throws IllegalVariableEvaluationException {
-        HashMap<String, String> result = new HashMap<>();
-
-        runContext.render(this.env).asMap(String.class, String.class)
-            .forEach(throwBiConsumer((s, s2) ->
-            {
-                result.put(runContext.render(s), runContext.render(s2));
-            }));
-
-        return result;
+        return runContext.render(this.env).asMap(String.class, String.class);
     }
 
     private static String shellQuote(String value) {
