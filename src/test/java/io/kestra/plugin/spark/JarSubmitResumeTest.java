@@ -133,6 +133,34 @@ class JarSubmitResumeTest {
     }
 
     @Test
+    void rendersInlineEnvKeysAndValuesOnce() throws Exception {
+        try (var master = new StubSparkMaster().states("FINISHED")) {
+            var task = task(master)
+                .env(Property.ofExpression("""
+                    {"FROM_INPUT": "{{ inputs.text }}", "{{ inputs.key }}": "value", "NUMBER": 5}"""))
+                .build();
+            var runContext = TestsUtils.mockRunContext(runContextFactory, task, ImmutableMap.of("text", "{{ 7 * 7 }}", "key", "{{ 6 * 7 }}"));
+
+            task.run(runContext);
+
+            assertThat(submittedEnv(master), is(Map.of("FROM_INPUT", "{{ 7 * 7 }}", "{{ 6 * 7 }}", "value", "NUMBER", "5")));
+        }
+    }
+
+    @Test
+    void doesNotRenderTheContentOfAnEnvMapExpression() throws Exception {
+        try (var master = new StubSparkMaster().states("FINISHED")) {
+            var task = task(master).env(Property.ofExpression("{{ inputs.envs }}")).build();
+            var envs = Map.of("FROM_DATA", "{{ 7 * 7 }}", "{{ 6 * 7 }}", "value");
+            var runContext = TestsUtils.mockRunContext(runContextFactory, task, ImmutableMap.of("envs", envs));
+
+            task.run(runContext);
+
+            assertThat(submittedEnv(master), is(envs));
+        }
+    }
+
+    @Test
     void reattachesToTheDriverOfAPreviousAttemptInsteadOfSubmittingItAgain() throws Exception {
         try (var master = new StubSparkMaster().states("RUNNING", "FINISHED")) {
             var task = task(master).build();
@@ -571,6 +599,12 @@ class JarSubmitResumeTest {
             .pollInterval(Property.ofValue(Duration.ofSeconds(1)))
             .mainResource(Property.ofValue(APP_JAR))
             .mainClass(Property.ofValue(MAIN_CLASS));
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, String> submittedEnv(StubSparkMaster master) throws IOException {
+        var body = JacksonMapper.ofJson().readTree(master.createBodies.getFirst());
+        return JacksonMapper.ofJson().convertValue(body.get("environmentVariables"), Map.class);
     }
 
     private RunContext runContext(AbstractSubmit task) {
